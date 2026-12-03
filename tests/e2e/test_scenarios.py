@@ -328,7 +328,11 @@ def test_16_课程不接受班级字段(world):
 def test_17_Agent发起签到并撤销(world):
     """预览（库里没有）→ 确认（生成）→ 撤销（作废），action_log 两条。"""
     params = {"classId": world.class_id, "courseId": world.course_id,
-              "title": "Agent 发起", "durationMinutes": 20, "lateAfterSec": 300}
+              "title": "Agent 发起", "durationMinutes": 20, "lateAfterSec": 300,
+              # CR-030：正常路径由 agent-service 用教师浏览器定位注入锚点；
+              # e2e 直连工具端点，这里显式模拟同一份参数。
+              "anchorLat": 39.9042, "anchorLng": 116.4074,
+              "anchorAccuracyM": 25, "anchorCoordSystem": "WGS84"}
     before = world.teacher.ok(
         f"/api/v1/admin/sessions?classId={world.class_id}&size=100",
         method="GET").data["items"]
@@ -349,6 +353,12 @@ def test_17_Agent发起签到并撤销(world):
     assert session_status(world.teacher, sid) == "ACTIVE"
     assert ex.data["actionLogId"]
 
+    # CR-030：助手发起的场次同样带锚点、同样强制校验
+    sm = agent_tool(world, world.teacher, "get_session_summary", {"sessionId": sid})
+    assert sm.data["result"]["locationRequired"] is True, sm.body
+    assert abs(float(sm.data["result"]["anchorLat"]) - 39.9042) < 1e-6, sm.body
+    assert sm.data["result"]["radiusM"] == 200, sm.body
+
     un = world.java.post(f"/internal/agent/actions/{ex.data['actionLogId']}/undo", {},
                          headers={"X-Internal-Token": INTERNAL_TOKEN,
                                   "X-User-Token": world.teacher.token})
@@ -360,7 +370,8 @@ def test_17_Agent发起签到并撤销(world):
 def test_18_确认令牌过期与参数篡改(world):
     """过期 → FA-6002；篡改 → FA-6003；两者都不执行。"""
     params = {"classId": world.class_id, "courseId": world.course_id,
-              "title": "过期用例", "durationMinutes": 10}
+              "title": "过期用例", "durationMinutes": 10,
+              "anchorLat": 39.9042, "anchorLng": 116.4074, "anchorAccuracyM": 25}
     pv = agent_tool(world, world.teacher, "create_session", params)
     token = pv.data["confirmToken"]
     time.sleep(61)          # 契约写死 60 秒（§11.5）
@@ -377,6 +388,15 @@ def test_18_确认令牌过期与参数篡改(world):
         f"/api/v1/admin/sessions?classId={world.class_id}&size=100",
         method="GET").data["items"]]
     assert "过期用例" not in titles, "令牌失效/篡改的请求都不得创建会话"
+
+    # CR-030：没有定位（浏览器拒绝授权/超时）→ 明确拒绝，不得静默降级成不校验
+    no_geo = {"classId": world.class_id, "courseId": world.course_id,
+              "title": "无定位用例", "durationMinutes": 10}
+    rejected = agent_tool(world, world.teacher, "create_session", no_geo)
+    assert rejected.status == 400 and rejected.code == "FA-3010", rejected.body
+    assert "无定位用例" not in [x["title"] for x in world.teacher.ok(
+        f"/api/v1/admin/sessions?classId={world.class_id}&size=100",
+        method="GET").data["items"]]
 
 
 @pytest.mark.high_liveness
