@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, ApiError, messageOf } from '@/shared/api/client'
 import { auth, loadMe, logout } from '@/shared/store/auth'
+import { ADMIN_EVENTS, onAdminChange } from '@/shared/live/adminLive'
 import type { ClassRow, CourseRow, ProfileRequestRow, ScopeRow, TeacherRow } from '@/shared/api/types'
 
 const router = useRouter()
@@ -389,6 +390,12 @@ async function submitHandle() {
     handleDlg.saving = false
   }
 }
+
+/* 实时同步：任何教师授权范围的授予/撤销（含开课教师自动同步授权）都会广播，
+   抽屉开着就刷新授权清单；教师列表本体（fa-auth）暂无事件，靠翻页重查。 */
+onAdminChange(ADMIN_EVENTS.TEACHER_SCOPE, () => {
+  if (drawer.open) loadScopes()
+})
 
 onMounted(async () => {
   await load()

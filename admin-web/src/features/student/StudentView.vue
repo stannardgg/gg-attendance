@@ -3,6 +3,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, messageOf, request } from '@/shared/api/client'
+import { ADMIN_EVENTS, onAdminChange } from '@/shared/live/adminLive'
 import type { ClassRow, FaceStatusDetail, ImportResult, StudentProfileRequestRow, StudentRow } from '@/shared/api/types'
 
 /* ---------------- 学生档案 ---------------- */
@@ -361,6 +362,11 @@ async function submitHandle() {
 function shortTime(value?: string): string {
   return (value || '').replace('T', ' ').slice(0, 16)
 }
+
+/* 实时同步：学生增删改/CSV 导入与人脸审核（faceStatus 列）提交后刷新本页；
+   班级变动（新建/归档）也顺带刷新班级筛选下拉。 */
+onAdminChange([ADMIN_EVENTS.STUDENT, ADMIN_EVENTS.FACE], load)
+onAdminChange(ADMIN_EVENTS.CLASS, loadClasses)
 
 onMounted(async () => {
   const fromQuery = Number(route.query.classId)

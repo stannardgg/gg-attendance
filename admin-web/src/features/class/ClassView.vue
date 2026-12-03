@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, messageOf } from '@/shared/api/client'
 import { auth, isAdmin } from '@/shared/store/auth'
+import { ADMIN_EVENTS, onAdminChange } from '@/shared/live/adminLive'
 import type { ClassRow, TeacherRow } from '@/shared/api/types'
 
 const router = useRouter()
@@ -189,6 +190,10 @@ async function copyCode(row: ClassRow) {
     ElMessage.warning(`邀请码：${row.code}`)
   }
 }
+
+/* 实时同步：班级增删改、以及学生增删/转班/归档（在读人数列）提交后自动刷新。
+   事件来自 /api/v1/admin/live，只含类型与范围，不含数据本体。 */
+onAdminChange(ADMIN_EVENTS.CLASS, load)
 
 onMounted(() => {
   load()

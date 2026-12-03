@@ -14,6 +14,7 @@ import {
   setToken
 } from '@/shared/api/client'
 import type { LoginResult, Me } from '@/shared/api/types'
+import { closeAdminLive, ensureAdminLive } from '@/shared/live/adminLive'
 
 interface AuthState {
   profile: Me['profile'] | null
@@ -52,6 +53,7 @@ export async function loadMe(): Promise<void> {
     auth.permissions = []
     auth.scope = { classIds: [], courseIds: [] }
     auth.ready = true
+    closeAdminLive()
     return
   }
   if (!getToken()) {
@@ -72,10 +74,13 @@ export async function loadMe(): Promise<void> {
     auth.profile = me.profile
     auth.permissions = me.permissions ?? []
     auth.scope = me.scope ?? { classIds: [], courseIds: [] }
+    // 身份就绪即接入实时变更通道（幂等）：班级/学生/课程等列表的自动刷新依赖它
+    ensureAdminLive()
   } catch (err) {
     // 令牌失效时不要静默：清掉并让守卫把用户送回登录页
     if (err instanceof ApiError && err.code === 'FA-1002') clearTokens()
     auth.profile = null
+    closeAdminLive()
   } finally {
     auth.ready = true
   }
@@ -90,4 +95,5 @@ export async function logout(): Promise<void> {
   clearTokens()
   auth.profile = null
   auth.permissions = []
+  closeAdminLive()
 }
