@@ -164,6 +164,11 @@ export interface SessionRow {
   absentCount: number
   closedAt?: string
   createdAt: string
+  /** CR-030：教师锚点（WGS84）。未开启位置校验时为空 */
+  anchorLat?: number | null
+  anchorLng?: number | null
+  radiusM?: number
+  locationRequired?: boolean
 }
 
 export interface AttendanceRow {

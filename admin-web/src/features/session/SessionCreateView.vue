@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api, ApiError, messageOf } from '@/shared/api/client'
 import type { ClassRow, CourseRow, SessionRow } from '@/shared/api/types'
+import { currentPosition, GeoError, geoMessage, type GeoFix } from '@/shared/utils/geolocation'
 
 const router = useRouter()
 const step = ref(0)
@@ -21,8 +22,18 @@ const picked = reactive({
   // el-input-number 清空时会回 undefined，声明成可空才能过类型检查；提交时再兜默认值
   durationMinutes: 90 as number | undefined,
   lateAfterSec: 300 as number | undefined,
-  allowAppeal: true
+  allowAppeal: true,
+  // CR-030：默认强制位置校验。教师拿不到定位时必须显式关闭，
+  // 不做「取不到就自动不校验」的静默降级。
+  locationRequired: true,
+  radiusM: 200 as number | undefined
 })
+
+// 教师锚点。null 表示还没取到（可能是没点、被拒绝、或浏览器不支持）
+const anchor = ref<GeoFix | null>(null)
+const anchorAt = ref('')
+const locating = ref(false)
+const anchorError = ref('')
 
 const filteredClasses = computed(() => {
   const k = keywordClass.value.trim()
@@ -38,6 +49,34 @@ const lateLabel = computed(() => {
   const m = Math.round(sec / 60)
   return m >= 1 ? `${m} 分钟` : `${sec} 秒`
 })
+
+const anchorLabel = computed(() => {
+  if (!anchor.value) return ''
+  const a = anchor.value.accuracyM
+  return `${anchor.value.lat.toFixed(5)}, ${anchor.value.lng.toFixed(5)}`
+    + (a == null ? '' : ` · 精度约 ${a} 米`)
+})
+
+/** 取教师当前位置作为围栏圆心。失败不抛：UI 要区分「没取」和「取不到」。 */
+async function captureAnchor() {
+  locating.value = true
+  anchorError.value = ''
+  try {
+    anchor.value = await currentPosition(12_000)
+    anchorAt.value = new Date().toLocaleTimeString()
+  } catch (err) {
+    anchor.value = null
+    anchorError.value = err instanceof GeoError ? geoMessage(err.reason) : '暂时无法获取位置'
+  } finally {
+    locating.value = false
+  }
+}
+
+/** 进入确认页时自动取一次锚点：发起前最后一次能拿到「圆心」的时机 */
+function toConfirm() {
+  step.value = 3
+  if (picked.locationRequired && !anchor.value) void captureAnchor()
+}
 
 async function loadOrg() {
   loading.value = true
@@ -83,6 +122,11 @@ async function submit() {
     ElMessage.warning('请填写场次标题')
     return
   }
+  if (picked.locationRequired && !anchor.value) {
+    ElMessage.warning('本场开启了位置校验，但还没拿到你的当前位置')
+    step.value = 2
+    return
+  }
   submitting.value = true
   try {
     const created = await api.post<SessionRow>('/api/v1/admin/sessions', {
@@ -91,7 +135,17 @@ async function submit() {
       title: picked.title.trim(),
       durationMinutes: picked.durationMinutes ?? 90,
       lateAfterSec: picked.lateAfterSec ?? 300,
-      allowAppeal: picked.allowAppeal
+      allowAppeal: picked.allowAppeal,
+      locationRequired: picked.locationRequired,
+      radiusM: picked.radiusM ?? 200,
+      location: anchor.value
+        ? {
+            lat: anchor.value.lat,
+            lng: anchor.value.lng,
+            accuracyM: anchor.value.accuracyM,
+            coordSystem: anchor.value.coordSystem
+          }
+        : undefined
     })
     ElMessage.success(`已发起，应到 ${created.expectedCount} 人`)
     router.replace(`/sessions/${created.id}/live`)
@@ -185,8 +239,38 @@ onMounted(loadOrg)
             <el-switch v-model="picked.allowAppeal" />
             <span class="unit">关闭后学生无法对本次失败记录发起申诉</span>
           </el-form-item>
+          <el-form-item label="位置校验">
+            <el-switch v-model="picked.locationRequired" />
+            <span class="unit">开启后，学生必须在你附近才能签到</span>
+          </el-form-item>
+          <template v-if="picked.locationRequired">
+            <el-form-item label="签到半径">
+              <el-input-number v-model="picked.radiusM" :min="20" :max="1000" :step="50" />
+              <span class="unit">米 · 教学楼内建议 200 米（GPS 误差通常 10~50 米）</span>
+            </el-form-item>
+            <el-form-item label="当前位置">
+              <div class="anchor-box">
+                <div>
+                  <el-button :loading="locating" @click="captureAnchor">
+                    {{ anchor ? '重新获取' : '获取当前位置' }}
+                  </el-button>
+                  <span v-if="anchor" class="unit">
+                    {{ anchorLabel }}<template v-if="anchorAt"> · {{ anchorAt }}</template>
+                  </span>
+                  <span v-else class="unit">未获取 —— 没有圆心，学生无法通过校验</span>
+                </div>
+                <el-alert
+                  v-if="anchorError"
+                  type="error"
+                  :closable="false"
+                  show-icon
+                  :title="anchorError"
+                />
+              </div>
+            </el-form-item>
+          </template>
         </el-form>
-        <el-button type="primary" @click="step = 3">下一步</el-button>
+        <el-button type="primary" @click="toConfirm">下一步</el-button>
       </div>
 
       <!-- 4. 大字确认 -->
@@ -204,6 +288,12 @@ onMounted(loadOrg)
           <el-descriptions-item label="签到时长">{{ picked.durationMinutes ?? 90 }} 分钟</el-descriptions-item>
           <el-descriptions-item label="迟到阈值">{{ lateLabel }}</el-descriptions-item>
           <el-descriptions-item label="允许申诉">{{ picked.allowAppeal ? '是' : '否' }}</el-descriptions-item>
+          <el-descriptions-item label="位置校验">
+            <template v-if="picked.locationRequired">
+              开启 · 半径 {{ picked.radiusM ?? 200 }} 米<template v-if="anchor"> · 圆心已取</template>
+            </template>
+            <template v-else>关闭（学生位置仅记录，不拦截）</template>
+          </el-descriptions-item>
           <el-descriptions-item label="讲师">{{ picked.classRow?.ownerTeacherName || '—' }}</el-descriptions-item>
         </el-descriptions>
         <el-alert type="warning" :closable="false" show-icon style="max-width: 720px; margin: 0 auto 18px">
@@ -225,6 +315,11 @@ onMounted(loadOrg)
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+.anchor-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 .cards {
   display: grid;
