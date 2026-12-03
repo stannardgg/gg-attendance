@@ -36,7 +36,7 @@ def build(checkpointer: Any = None):
     graph.add_node("confirm", confirm)
     graph.add_node("commit", commit)
     graph.add_node("answer", answer)
-
+    #点和点之间连接的边，条件边多了个判定函数
     graph.add_edge(START, "intake")
     graph.add_edge("intake", "route")
     graph.add_conditional_edges("route", after_route, {"plan": "plan", "answer": "answer"})
