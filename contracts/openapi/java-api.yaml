@@ -175,9 +175,22 @@ paths:
         申诉与签到互斥，提交后不可再参与该场次；⑤ 刷脸失败次数未达上限
         （否则 `FA-3005`，CR-023）；⑥ 人脸档案为 `ACTIVE`（否则 `FA-4006`）。
         课程不参与校验 —— 应到名单只跟班级走（D7）。
+
+        CR-030：请求体可选，只用于携带一次定位结果。会话 `locationRequired=true` 时
+        缺位置以 `FA-3010` 拒绝、精度差于 100m 以 `FA-3012`、超出 `radiusM` 以
+        `FA-3011`。判定在发票之前，学生不必先刷脸才发现不在范围。
       operationId: joinSession
       parameters:
         - $ref: '#/components/parameters/PathSessionId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                location: { $ref: '#/components/schemas/LocationReq' }
       responses:
         '200':
           description: 票据已签发
@@ -188,7 +201,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
-      x-error-codes: [FA-3001, FA-3003, FA-3004, FA-3005, FA-4006, FA-5001]
+      x-error-codes: [FA-3001, FA-3003, FA-3004, FA-3005, FA-3010, FA-3011, FA-3012, FA-4006, FA-5001]
 
   /api/v1/mobile/attendance/{sid}:
     get:
@@ -1130,6 +1143,10 @@ paths:
         已归档 → `FA-2004`。
         创建时快照应到名单 = `students WHERE class_id=? AND status='ACTIVE'`，
         写入 `expected_count` 供大屏展示，**与 courseId 无关**（D7）。
+
+        CR-030：`locationRequired` 缺省 true。为 true 时 `location` 必填，
+        否则以 `FA-3010` 拒绝 —— 没有圆心的围栏会让全班都签不上。
+        教师确实无法定位时，必须显式传 `locationRequired: false`。
       operationId: createSession
       requestBody:
         required: true
@@ -1145,7 +1162,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-      x-error-codes: [FA-2001, FA-2004, FA-2006]
+      x-error-codes: [FA-2001, FA-2004, FA-2006, FA-3010]
 
   /api/v1/admin/sessions/{id}/close:
     post:
@@ -1422,7 +1439,14 @@ paths:
       description: |
         返回 60 秒单次消费的 code；Agent 服务用 `POST /agent/sso/exchange` 换成会话 token。
         **不把 JWT 放进 URL**，避免被 nginx 日志记录（D6）。
+        可选带上教师当前位置：随 code 存在服务端，换票时交回 Agent，
+        用于助手发起签到时的围栏锚点（CR-030）；坐标同样不进 URL。
       operationId: agentSessionCode
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentSessionReq' }
       responses:
         '200':
           description: code 与到期时间
@@ -2221,6 +2245,22 @@ components:
         absentCount: { type: integer }
         closedAt: { type: string, format: date-time, nullable: true }
         createdAt: { type: string, format: date-time }
+        anchorLat: { type: number, format: double, nullable: true, description: CR-030 教师锚点纬度（WGS84），仅教师/管理员端可见 }
+        anchorLng: { type: number, format: double, nullable: true, description: CR-030 教师锚点经度（WGS84） }
+        radiusM: { type: integer, description: CR-030 允许签到半径（米） }
+        locationRequired: { type: boolean, description: CR-030 是否强制校验位置 }
+
+    # CR-030：一次定位结果。coordSystem 只接受 WGS84 / GCJ02，
+    # 服务端统一归一到 WGS84 后入库；未知值按 WGS84 处理并记 warn。
+    LocationReq:
+      type: object
+      additionalProperties: false
+      required: [lat, lng]
+      properties:
+        lat: { type: number, format: double, minimum: -90, maximum: 90 }
+        lng: { type: number, format: double, minimum: -180, maximum: 180 }
+        accuracyM: { type: integer, minimum: 0, maximum: 100000, description: 客户端自报精度（米），超过 100 判 FA-3012 }
+        coordSystem: { type: string, enum: [WGS84, GCJ02], default: WGS84, description: 坐标系；高德/微信 JSSDK 为 GCJ02，浏览器原生为 WGS84 }
 
     SessionCreateReq:
       type: object
@@ -2241,6 +2281,20 @@ components:
           maximum: 7200
           default: 300
         allowAppeal: { type: boolean, default: true }
+        locationRequired:
+          type: boolean
+          default: true
+          description: CR-030 缺省视为 true；为 true 且未传 location 时以 FA-3010 拒绝发起
+        radiusM:
+          type: integer
+          minimum: 20
+          maximum: 1000
+          default: 200
+          description: CR-030 允许签到半径（米）
+        location:
+          allOf:
+            - $ref: '#/components/schemas/LocationReq'
+          description: CR-030 教师当前位置，作为围栏圆心
 
     SessionResp:
       allOf:
@@ -2596,3 +2650,10 @@ components:
         - type: object
           properties:
             data: { $ref: '#/components/schemas/AgentCodeData' }
+
+    AgentSessionReq:
+      type: object
+      additionalProperties: false
+      description: 可选。带上教师定位后，助手发起的签到会以它为围栏圆心（CR-030）。
+      properties:
+        location: { $ref: '#/components/schemas/LocationReq' }

@@ -37,6 +37,9 @@ public enum ErrorCode {
     ALREADY_CHECKED_IN("FA-3003", HttpStatus.CONFLICT, "你已完成签到，无需重复"),
     NOT_IN_CLASS("FA-3004", HttpStatus.FORBIDDEN, "你不在本次签到的班级中"),
     RETRY_EXCEEDED("FA-3005", HttpStatus.TOO_MANY_REQUESTS, "超过三次识别失败，联系管理员"),
+    LOCATION_UNAVAILABLE("FA-3010", HttpStatus.BAD_REQUEST, "无法获取你的位置，请允许定位权限后重试"),
+    LOCATION_OUT_OF_RANGE("FA-3011", HttpStatus.FORBIDDEN, "不在签到范围内，请靠近教室后重试"),
+    LOCATION_INACCURATE("FA-3012", HttpStatus.BAD_REQUEST, "定位精度不足，请移动到信号较好的位置重试"),
 
     // ---- 4xxx 人脸 ----
     NO_FACE("FA-4001", HttpStatus.BAD_REQUEST, "未检测到人脸"),

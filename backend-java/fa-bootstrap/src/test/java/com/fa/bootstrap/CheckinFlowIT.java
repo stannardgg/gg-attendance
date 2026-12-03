@@ -80,12 +80,12 @@ class CheckinFlowIT extends ItBase {
 
         // 管理员不能发起
         ResponseEntity<JsonNode> denied = post("/api/v1/admin/sessions",
-                Map.of("classId", cid, "courseId", kid, "title", "x", "durationMinutes", 30), admin);
+                Map.of("classId", cid, "courseId", kid, "title", "x", "durationMinutes", 30, "locationRequired", false), admin);
         assertThat(denied.getStatusCode().value()).isEqualTo(403);
         assertThat(code(denied)).isEqualTo("FA-1003");
 
         ResponseEntity<JsonNode> created = post("/api/v1/admin/sessions",
-                Map.of("classId", cid, "courseId", kid, "title", "流程签到", "durationMinutes", 30), teacher);
+                Map.of("classId", cid, "courseId", kid, "title", "流程签到", "durationMinutes", 30, "locationRequired", false), teacher);
         assertThat(created.getStatusCode().value()).isEqualTo(200);
         JsonNode sess = created.getBody().path("data");
         long sid = sess.path("id").asLong();
@@ -192,7 +192,7 @@ class CheckinFlowIT extends ItBase {
         String teacher = login("AT" + s, "Teacher12345");
 
         long sid = post("/api/v1/admin/sessions",
-                Map.of("classId", cid, "courseId", kid, "title", "申诉签到", "durationMinutes", 30), teacher)
+                Map.of("classId", cid, "courseId", kid, "title", "申诉签到", "durationMinutes", 30, "locationRequired", false), teacher)
                 .getBody().path("data").path("id").asLong();
         post("/api/v1/admin/sessions/" + sid + "/close", null, teacher);
 
@@ -238,7 +238,7 @@ class CheckinFlowIT extends ItBase {
 
         // 会话保持 ACTIVE：本用例要证明「签到过程中」也能申诉
         long sid = post("/api/v1/admin/sessions",
-                Map.of("classId", cid, "courseId", kid, "title", "进行中申诉签到", "durationMinutes", 30),
+                Map.of("classId", cid, "courseId", kid, "title", "进行中申诉签到", "durationMinutes", 30, "locationRequired", false),
                 teacher).getBody().path("data").path("id").asLong();
         assertThat(jdbc.update("UPDATE face_profile SET status = 'ACTIVE', sample_count = 5 "
                         + "WHERE student_id = ?", stuId))
@@ -304,7 +304,7 @@ class CheckinFlowIT extends ItBase {
         String teacher = login("RT" + s, "Teacher12345");
 
         long sid = post("/api/v1/admin/sessions",
-                Map.of("classId", cid, "courseId", kid, "title", "限次签到", "durationMinutes", 30),
+                Map.of("classId", cid, "courseId", kid, "title", "限次签到", "durationMinutes", 30, "locationRequired", false),
                 teacher).getBody().path("data").path("id").asLong();
         assertThat(jdbc.update("UPDATE face_profile SET status = 'ACTIVE', sample_count = 5 "
                         + "WHERE student_id = ?", stuId))

@@ -45,6 +45,9 @@
     { "code": "FA-3003", "http": 409, "domain": "签到", "message": "你已完成签到，无需重复", "note": "由 uk_att_session_student 的 DuplicateKeyException 转换而来（§9.3）" },
     { "code": "FA-3004", "http": 403, "domain": "签到", "message": "你不在本次签到的班级中" },
     { "code": "FA-3005", "http": 429, "domain": "签到", "message": "超过三次识别失败，联系管理员", "note": "每会话每人 3 次（MAX_RETRY_PER_SESSION）；文案为业主验收口径，刷新后锁死态页面原样可见" },
+    { "code": "FA-3010", "http": 400, "domain": "签到", "message": "无法获取你的位置，请允许定位权限后重试", "note": "CR-030：会话开启位置校验但请求未带坐标（含浏览器拒绝授权、超时、非安全上下文）。教师发起签到时同一码表示未取得锚点，此窘境不得静默降级为不校验" },
+    { "code": "FA-3011", "http": 403, "domain": "签到", "message": "不在签到范围内，请靠近教室后重试", "note": "CR-030：Haversine 距离 > 会话 radius_m。距离与锚点坐标不得下发给学生端，避免暴露教师精确位置" },
+    { "code": "FA-3012", "http": 400, "domain": "签到", "message": "定位精度不足，请移动到信号较好的位置重试", "note": "CR-030：客户端自报 accuracy > LOCATION_MAX_ACCURACY_M（默认 100m）。精度过差的坐标不能作为放行依据，也不能作为拒绝依据" },
 
     { "code": "FA-4001", "http": 400, "domain": "人脸", "message": "未检测到人脸", "note": "连续 3 帧无脸才判，单帧不判（§10.2）" },
     { "code": "FA-4002", "http": 400, "domain": "人脸", "message": "只能留下一个人进行签到", "note": "仅计宽度 ≥ MULTI_FACE_MIN_PX(90px) 的脸，连续 3 帧才触发（§4.5）" },

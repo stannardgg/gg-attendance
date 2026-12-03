@@ -1,5 +1,8 @@
 package com.fa.checkin.api.dto;
 
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.DecimalMax;
+import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
@@ -25,7 +28,30 @@ public final class CheckinDtos {
             @NotBlank @Size(max = 120) String title,
             @NotNull @Min(1) @Max(240) Integer durationMinutes,
             @Min(0) @Max(7200) Integer lateAfterSec,
-            Boolean allowAppeal) {
+            Boolean allowAppeal,
+            // CR-030：位置校验。locationRequired 缺省视为 true —— 业主口径是「必须
+            // 和教师在一个范围内」，要放弃校验必须显式传 false，不能靠漏传。
+            @Valid LocationReq location,
+            @Min(20) @Max(1000) Integer radiusM,
+            Boolean locationRequired) {
+    }
+
+    /**
+     * 一次定位结果（CR-030）。
+     *
+     * <p>{@code coordSystem} 只接受 WGS84 / GCJ02；缺省按 WGS84 处理。
+     * 未知值不报错——客户端五花八门，报错会把本可签到的学生挡在门外，
+     * 但服务端会记一条 warn 便于发现新增坐标系。
+     */
+    public record LocationReq(
+            @NotNull @DecimalMin("-90") @DecimalMax("90") BigDecimal lat,
+            @NotNull @DecimalMin("-180") @DecimalMax("180") BigDecimal lng,
+            @Min(0) @Max(100000) Integer accuracyM,
+            String coordSystem) {
+    }
+
+    /** join 请求体：位置可选，是否需要由会话的 location_required 决定。 */
+    public record JoinReq(@Valid LocationReq location) {
     }
 
     public record Session(
@@ -47,7 +73,12 @@ public final class CheckinDtos {
             long lateCount,
             long absentCount,
             LocalDateTime closedAt,
-            LocalDateTime createdAt) {
+            LocalDateTime createdAt,
+            // CR-030：锚点只下发给教师/管理员端；学生端只拿到「在不在范围内」的结论
+            BigDecimal anchorLat,
+            BigDecimal anchorLng,
+            Integer radiusM,
+            Boolean locationRequired) {
     }
 
     /** 内部 context：Python 用它快速拒绝不该签到的人。 */
