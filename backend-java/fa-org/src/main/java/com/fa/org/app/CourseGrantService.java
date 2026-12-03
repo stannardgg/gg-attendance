@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -47,14 +48,17 @@ public class CourseGrantService {
     private final StudentMapper studentMapper;
     private final JdbcTemplate jdbc;
     private final AuditWriter audit;
+    private final ApplicationEventPublisher events;
 
     public CourseGrantService(CourseGrantMapper grantMapper, CourseMapper courseMapper,
-                              StudentMapper studentMapper, JdbcTemplate jdbc, AuditWriter audit) {
+                              StudentMapper studentMapper, JdbcTemplate jdbc, AuditWriter audit,
+                              ApplicationEventPublisher events) {
         this.grantMapper = grantMapper;
         this.courseMapper = courseMapper;
         this.studentMapper = studentMapper;
         this.jdbc = jdbc;
         this.audit = audit;
+        this.events = events;
     }
 
     @DataScope
@@ -140,6 +144,7 @@ public class CourseGrantService {
 
         audit.write("COURSE_GRANT", "COURSE", courseId,
                 "授权学生 " + student.getName() + "（" + student.getStudentNo() + "）课程 " + course.getName());
+        events.publishEvent(AdminChangeEvent.courseGrantChanged(courseId));
         return toRespList(List.of(g)).get(0);
     }
 
@@ -166,6 +171,7 @@ public class CourseGrantService {
                 "撤销授权：" + (student == null ? "studentId=" + studentId
                         : "学生 " + student.getName() + "（" + student.getStudentNo() + "）")
                         + " · 课程 " + course.getName());
+        events.publishEvent(AdminChangeEvent.courseGrantChanged(courseId));
     }
 
     private Course requireCourse(long courseId) {

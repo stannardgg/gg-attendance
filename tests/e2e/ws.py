@@ -24,14 +24,19 @@ class WsError(AssertionError):
 
 
 class LiveChannel:
-    """连到 /api/v1/admin/sessions/{sid}/live?token=... 并收集事件。"""
+    """连到 /api/v1/admin/sessions/{sid}/live?token=... 并收集事件。
 
-    def __init__(self, base: str, session_id: int, token: str, timeout: float = 5.0):
+    path 参数可换成别的通道（如管理端实时变更 /api/v1/admin/live?token=...），
+    握手与解帧逻辑完全一致。
+    """
+
+    def __init__(self, base: str, session_id: int, token: str, timeout: float = 5.0,
+                 path: str | None = None):
         u = urllib.parse.urlparse(base)
         self.secure = u.scheme == "https"
         self.host = u.hostname
         self.port = u.port or (443 if self.secure else 80)
-        self.path = f"/api/v1/admin/sessions/{session_id}/live?token={token}"
+        self.path = path or f"/api/v1/admin/sessions/{session_id}/live?token={token}"
         self.sock = None
         self.buf = b""
         self.events: list[dict] = []

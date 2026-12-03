@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { ADMIN_EVENTS, onAdminChange } from '@/shared/live/adminLive'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, messageOf } from '@/shared/api/client'
@@ -316,6 +317,16 @@ async function removeGrant(row: CourseGrantRow) {
     ElMessage.error(messageOf(err))
   }
 }
+
+/* 实时同步：课程增删改后刷新列表；授权变动刷新打开中的授权对话框（关闭时 loadGrants 自带 no-op）。
+   订阅放在这里是因为 grantDialog 声明在下方，必须先声明再引用（TDZ）。 */
+onAdminChange(ADMIN_EVENTS.COURSE, () => {
+  load()
+  if (grantDialog.open) loadGrants()
+})
+onAdminChange(ADMIN_EVENTS.COURSE_GRANT, () => {
+  if (grantDialog.open) loadGrants()
+})
 </script>
 
 <template>

@@ -12,6 +12,7 @@ import com.fa.org.infra.TeacherScopeMapper;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -30,13 +31,16 @@ public class ScopeService {
     private final NameLookup nameLookup;
     private final JdbcTemplate jdbc;
     private final AuditWriter audit;
+    private final ApplicationEventPublisher events;
 
     public ScopeService(TeacherScopeMapper scopeMapper, NameLookup nameLookup,
-                        JdbcTemplate jdbc, AuditWriter audit) {
+                        JdbcTemplate jdbc, AuditWriter audit,
+                        ApplicationEventPublisher events) {
         this.scopeMapper = scopeMapper;
         this.nameLookup = nameLookup;
         this.jdbc = jdbc;
         this.audit = audit;
+        this.events = events;
     }
 
     public List<ScopeDtos.Resp> list(Long teacherId) {
@@ -83,6 +87,7 @@ public class ScopeService {
 
         audit.write("SCOPE_GRANT", "TEACHER", req.teacherId(),
                 "授权 " + req.scopeType() + ":" + req.scopeId());
+        events.publishEvent(AdminChangeEvent.teacherScopeChanged(req.teacherId()));
         return toRespList(List.of(entity)).get(0);
     }
 
@@ -96,6 +101,7 @@ public class ScopeService {
         scopeMapper.deleteById(id);
         audit.write("SCOPE_REVOKE", "TEACHER", entity.getTeacherId(),
                 "撤销授权 " + entity.getScopeType() + ":" + entity.getScopeId());
+        events.publishEvent(AdminChangeEvent.teacherScopeChanged(entity.getTeacherId()));
     }
 
     private void requireAdmin() {

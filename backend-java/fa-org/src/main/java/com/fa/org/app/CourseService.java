@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -48,14 +49,17 @@ public class CourseService {
     private final JdbcTemplate jdbc;
     private final NameLookup nameLookup;
     private final AuditWriter audit;
+    private final ApplicationEventPublisher events;
 
     public CourseService(CourseMapper courseMapper, TeacherScopeMapper scopeMapper,
-                         JdbcTemplate jdbc, NameLookup nameLookup, AuditWriter audit) {
+                         JdbcTemplate jdbc, NameLookup nameLookup, AuditWriter audit,
+                         ApplicationEventPublisher events) {
         this.courseMapper = courseMapper;
         this.scopeMapper = scopeMapper;
         this.jdbc = jdbc;
         this.nameLookup = nameLookup;
         this.audit = audit;
+        this.events = events;
     }
 
     @DataScope
@@ -124,6 +128,7 @@ public class CourseService {
         syncOwnerScope(entity.getId(), owner);
 
         audit.write("COURSE_CREATE", "COURSE", entity.getId(), "创建课程 " + entity.getName());
+        events.publishEvent(AdminChangeEvent.courseChanged(entity.getId()));
         return toRespList(List.of(entity)).get(0);
     }
 
@@ -162,6 +167,7 @@ public class CourseService {
             syncOwnerScope(id, syncedOwner);
         }
         audit.write("COURSE_UPDATE", "COURSE", id, "编辑课程 " + entity.getName());
+        events.publishEvent(AdminChangeEvent.courseChanged(id));
         return toRespList(List.of(entity)).get(0);
     }
 
@@ -196,6 +202,7 @@ public class CourseService {
         scope.setGrantedBy(user == null ? null : user.accountId());
         scopeMapper.insert(scope);
         audit.write("SCOPE_GRANT", "TEACHER", teacherId, "开课教师同步授权 COURSE:" + courseId);
+        events.publishEvent(AdminChangeEvent.teacherScopeChanged(teacherId));
     }
 
     @Transactional
@@ -212,6 +219,7 @@ public class CourseService {
             entity.setStatus("ARCHIVED");
             courseMapper.updateById(entity);
             audit.write("COURSE_ARCHIVE", "COURSE", id, "因被 " + sessions + " 场会话引用而归档");
+            events.publishEvent(AdminChangeEvent.courseChanged(id));
             return new ClassDtos.DeleteResult(id, true);
         }
 
@@ -219,6 +227,7 @@ public class CourseService {
         // CR-026：授权行跟着课程走，孤儿行会让快照 join 出幽灵学生
         jdbc.update("delete from course_student_grant where course_id = ?", id);
         audit.write("COURSE_DELETE", "COURSE", id, "删除课程 " + entity.getName());
+        events.publishEvent(AdminChangeEvent.courseChanged(id));
         return new ClassDtos.DeleteResult(id, false);
     }
 

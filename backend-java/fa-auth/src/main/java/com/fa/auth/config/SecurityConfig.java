@@ -104,6 +104,10 @@ public class SecurityConfig {
                         // 它同样验签、验角色（TEACHER/ADMIN）、验黑名单，不放行等于大屏永远连不上。
                         .requestMatchers(HttpMethod.GET, "/api/v1/admin/sessions/*/live")
                         .permitAll()
+                        // 管理端实时变更通道，同一口径：握手放行，鉴权由
+                        // AdminLiveWsConfig.authorized() 完成（验签/角色/黑名单）。
+                        .requestMatchers(HttpMethod.GET, "/api/v1/admin/live")
+                        .permitAll()
                         .anyRequest().authenticated())
                 .exceptionHandling(eh -> eh
                         .authenticationEntryPoint((req, res, ex) ->

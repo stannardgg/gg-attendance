@@ -37,6 +37,7 @@ import org.apache.commons.csv.CSVParser;
 import org.apache.commons.csv.CSVRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -63,16 +64,19 @@ public class StudentService {
     private final NameLookup nameLookup;
     private final AuditWriter audit;
     private final JdbcTemplate jdbc;
+    private final ApplicationEventPublisher events;
 
     public StudentService(StudentMapper studentMapper, ClassGroupMapper classMapper,
                           FaceProfileMapper faceMapper, NameLookup nameLookup,
-                          AuditWriter audit, JdbcTemplate jdbc) {
+                          AuditWriter audit, JdbcTemplate jdbc,
+                          ApplicationEventPublisher events) {
         this.studentMapper = studentMapper;
         this.classMapper = classMapper;
         this.faceMapper = faceMapper;
         this.nameLookup = nameLookup;
         this.audit = audit;
         this.jdbc = jdbc;
+        this.events = events;
     }
 
     @DataScope
@@ -129,6 +133,9 @@ public class StudentService {
 
         faceMapper.insert(newFaceProfile(entity.getId()));
         audit.write("STUDENT_CREATE", "STUDENT", entity.getId(), "新增学生 " + entity.getStudentNo());
+        // 班级列表展示在读人数，成员变了班级也要一起喊（两个事件都带 scope，前端按需 refetch）
+        events.publishEvent(AdminChangeEvent.studentChanged(entity.getId()));
+        events.publishEvent(AdminChangeEvent.classChanged(req.classId()));
         return toRespList(List.of(entity)).get(0);
     }
 
@@ -139,6 +146,7 @@ public class StudentService {
             throw new BizException(ErrorCode.NOT_FOUND, "学生不存在");
         }
 
+        Long transferredFrom = null;
         if (req.name() != null) {
             entity.setName(req.name());
         }
@@ -151,15 +159,20 @@ public class StudentService {
             if (!"ACTIVE".equals(target.getStatus())) {
                 throw new BizException(ErrorCode.ORG_ARCHIVED, "目标班级已归档");
             }
-            Long from = entity.getClassId();
+            transferredFrom = entity.getClassId();
             entity.setClassId(req.classId());
             audit.write("STUDENT_TRANSFER", "STUDENT", id,
-                    "转班：" + from + " → " + req.classId() + "（" + entity.getStudentNo() + "）");
+                    "转班：" + transferredFrom + " → " + req.classId() + "（" + entity.getStudentNo() + "）");
         }
         if (req.status() != null) {
             entity.setStatus(req.status());
         }
         studentMapper.updateById(entity);
+        events.publishEvent(AdminChangeEvent.studentChanged(id));
+        if (transferredFrom != null) {
+            events.publishEvent(AdminChangeEvent.classChanged(transferredFrom));
+            events.publishEvent(AdminChangeEvent.classChanged(req.classId()));
+        }
         return toRespList(List.of(entity)).get(0);
     }
 
@@ -180,6 +193,8 @@ public class StudentService {
             jdbc.update("delete from face_vector where student_id = ?", id);
             audit.write("STUDENT_ARCHIVE", "STUDENT", id,
                     "有考勤记录，改为归档；人脸数据已同步清除（CR-028）");
+            events.publishEvent(AdminChangeEvent.studentChanged(id));
+            events.publishEvent(AdminChangeEvent.classChanged(entity.getClassId()));
             return new ClassDtos.DeleteResult(id, true);
         }
         studentMapper.deleteById(id);
@@ -189,6 +204,8 @@ public class StudentService {
         // CR-026：课程授权也要清，否则发起签到时快照会并进一个已不存在的学生
         jdbc.update("delete from course_student_grant where student_id = ?", id);
         audit.write("STUDENT_DELETE", "STUDENT", id, "删除学生 " + entity.getStudentNo());
+        events.publishEvent(AdminChangeEvent.studentChanged(id));
+        events.publishEvent(AdminChangeEvent.classChanged(entity.getClassId()));
         return new ClassDtos.DeleteResult(id, false);
     }
 
@@ -268,6 +285,10 @@ public class StudentService {
 
         audit.write("STUDENT_IMPORT", "CLASS", clazz.getId(),
                 "导入学生：新增 " + created + "，更新 " + updated + "，失败 " + failed);
+        // 批量导入只在结束时发一个整班事件（不逐行发）；importCsv 无事务，
+        // 由 AdminChangeListener 的 fallbackExecution 兜底立即广播。
+        events.publishEvent(AdminChangeEvent.classStudentsChanged(clazz.getId()));
+        events.publishEvent(AdminChangeEvent.classChanged(clazz.getId()));
         log.info("student-import class={} total={} created={} updated={} failed={}",
                 clazz.getId(), total, created, updated, failed);
         return new StudentDtos.ImportResult(total, created, updated, failed, errors);
@@ -332,6 +353,8 @@ public class StudentService {
 
         audit.write("FACE_REVIEW", "STUDENT", studentId,
                 "人脸审核：" + profile.getStatus());
+        // 学生列表带 faceStatus 列，审核结果要同步到管理端
+        events.publishEvent(AdminChangeEvent.faceChanged(studentId));
         // 同意态（CR-028）仅学生本人可见，教师审核响应不回传，置 null
         return new ScopeDtos.FaceStatusResp(profile.getStudentId(), profile.getStatus(),
                 profile.getSampleCount(), profile.getSubmittedAt(), profile.getReviewedAt(),

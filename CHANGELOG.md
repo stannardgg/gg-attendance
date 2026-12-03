@@ -26,6 +26,32 @@
     （默认 30 分钟）按过期处理——不静默降级成「不校验」。
   - 部署：`deploy/docker-compose.yml` 新增内网 `geo-mcp`（supergateway → Streamable HTTP）。
   - 说明：`docs/change-request/CR-030-geofence-checkin.md`。
+- **管理端数据变更实时同步（后端广播链路）**：数据库写操作提交后，经 WebSocket
+  `/api/v1/admin/live?token=<JWT>` 向在线教师/管理员推送轻量变更事件
+  （`{type, scope, serverTime}`，如 `EVT_STUDENT_CHANGED` + `student:12`），**不携带数据本体**
+  ——前端收到后按 scope refetch 当前页面，数据权限仍由 GET 接口的 DataScope 把关。
+  实现要点：
+  - 事件链路：fa-org 六个写 Service（班级/学生/课程/课程授权/教师授权范围/人脸）在事务内
+    `publishEvent`，`AdminChangeListener` 以 `@TransactionalEventListener(AFTER_COMMIT)` 在
+    **提交后**广播——事务回滚事件自动作废；`fallbackExecution=true` 兜底无事务的 CSV 导入路径。
+  - 端点与鉴权：`AdminLiveWsConfig`（fa-auth，因 TokenBlacklist 在该模块且依赖方向
+    fa-auth → fa-org）注册 `/api/v1/admin/live`，验签 + TEACHER/ADMIN 角色 + 登出黑名单三关；
+    SecurityConfig 对 GET 握手放行（与大屏 live 同口径，JWT 走 query）。
+  - 广播失败不影响业务：异常吞掉只记日志，前端掉线时下次 refetch 仍拿到新数据。
+  - 契约 `java-api.yaml` 已登记该端点（`x-websocket-events` 六类事件；登记用，不参与代码生成）。
+  - 单测 `AdminChangeBroadcasterTest`（fa-org）覆盖事件体形状、空订阅集、坏连接清理。
+- **admin-web 接入实时变更通道**：新增 `src/shared/live/adminLive.ts`——单例
+  WebSocket 客户端（断线指数退避重连封顶 30s，重连前静默续期换新 access，
+  1008 握手拒绝且换不出令牌即停止）；连接生命周期挂登录态（loadMe 成功接入、
+  logout/身份失效断开）；`onAdminChange(types, handler)` 订阅 API 默认 300ms
+  debounce（一次转班的多事件合并为一次刷新），setup 作用域内自动退订。
+  四个页面接通：班级（CLASS → 列表）、学生（STUDENT+FACE → 列表、CLASS →
+  班级下拉）、课程（COURSE → 列表与授权对话框、COURSE_GRANT → 授权对话框）、
+  教师授权（TEACHER_SCOPE → 授权抽屉）。`vue-tsc && vite build` 通过。
+- **e2e 场景**：`tests/e2e/test_admin_live_ws.py`——匿名连接拿不到
+  EVT_CONNECTED（1008 关闭）；管理员新建/删除班级 1.5 秒内收到
+  EVT_CLASS_CHANGED（scope=class:{id}）。`ws.py` LiveChannel 增加 `path`
+  参数以支持新通道（向后兼容）。
 
 ## [1.5.2] - 2026-11-25
 
