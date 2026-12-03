@@ -5,6 +5,28 @@
 
 批次完成标记（`batch-N-done`）与版本 tag 是两套，不写入本文件；本文件只记**可交付版本**。
 
+## [Unreleased]
+
+### Added
+- **签到地理围栏与定位 MCP（CR-030）**：学生签到时校验与教师锚点的直线距离，
+  同时把定位能力以 MCP 工具形式开放给大模型。
+  - 数据：`V11__checkin_location.sql` 给 `checkin_session` 加锚点/半径/开关，
+    新增 `checkin_location` 审计表（一会话一人一行，不污染固定 8 列的导出）。
+  - 判定：`LocationGate` 在 join 换票前执行——GCJ-02 先归一到 WGS84，
+    精度 >100m 判 `FA-3012`，Haversine 距离 > `radiusM` 判 `FA-3011`，
+    必填但无坐标判 `FA-3010`。距离用本地纯函数，不依赖在线服务，第三方故障不影响签到。
+  - 前端：教师发起签到时采集锚点并设半径（默认 200m，默认强制校验）；
+    学生入口页先定位再换票，定位类失败给「重新定位并进入」。
+  - Agent：`get_session_summary` 下发锚点；`agent-service` 新增 `geo_*` 白名单，
+    经 MCP 调 `osm-mcp`（MIT，无需 Key，npm 已发布）做逆地理编码/直线距离；
+    `GEO_MCP_URL` 为空时功能整体关闭，主链路零影响。
+  - Agent 发起签到同样校验：管理端打开助手前采集教师定位，随一次性会话链接带入
+    Streamlit；预览阶段由确定性代码注入 `create_session` 的锚点参数（模型填的坐标
+    一律覆盖）并强制开启校验。无定位判 `FA-3010`，定位超过 `GEO_MAX_AGE_SEC`
+    （默认 30 分钟）按过期处理——不静默降级成「不校验」。
+  - 部署：`deploy/docker-compose.yml` 新增内网 `geo-mcp`（supergateway → Streamable HTTP）。
+  - 说明：`docs/change-request/CR-030-geofence-checkin.md`。
+
 ## [1.5.2] - 2026-11-25
 
 ### Fixed
