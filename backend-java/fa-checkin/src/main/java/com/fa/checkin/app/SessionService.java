@@ -19,6 +19,8 @@ import com.fa.infra.audit.AuditWriter;
 import com.fa.org.app.ClassService;
 import com.fa.org.app.CourseService;
 import com.fa.org.infra.NameLookup;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -48,10 +50,12 @@ public class SessionService {
     private final AuditWriter audit;
     private final ClassService classService;
     private final CourseService courseService;
+    private final LocationGate locationGate;
 
     public SessionService(SessionMapper sessionMapper, AttendanceMapper attendanceMapper,
                           JdbcTemplate jdbc, NameLookup nameLookup, AuditWriter audit,
-                          ClassService classService, CourseService courseService) {
+                          ClassService classService, CourseService courseService,
+                          LocationGate locationGate) {
         this.sessionMapper = sessionMapper;
         this.attendanceMapper = attendanceMapper;
         this.jdbc = jdbc;
@@ -59,6 +63,7 @@ public class SessionService {
         this.audit = audit;
         this.classService = classService;
         this.courseService = courseService;
+        this.locationGate = locationGate;
     }
 
     @DataScope
@@ -89,6 +94,26 @@ public class SessionService {
         // qr_epoch 列保留（V1 DDL 已冻结，历史数据仍需可读），业务不再读写；
         // 新增行由 DDL 默认值 0 兜底。
         s.setAllowAppeal(req.allowAppeal() == null || req.allowAppeal());
+
+        // CR-030：默认开启位置校验。要放弃校验必须显式传 false —— 业主口径是
+        // 「学生必须和教师在一个范围内」，不能因为客户端漏传字段就静默变成不校验。
+        boolean locationRequired = !Boolean.FALSE.equals(req.locationRequired());
+        if (locationRequired && req.location() == null) {
+            // 没有锚点的「强制校验」会让每个学生都签不上，必须在发起时就失败。
+            // 教师确实拿不到定位（台式机、无权限）时，前端会引导其显式关闭校验。
+            throw new BizException(ErrorCode.LOCATION_UNAVAILABLE);
+        }
+        s.setLocationRequired(locationRequired);
+        s.setRadiusM(req.radiusM() == null ? 200 : req.radiusM());
+        if (req.location() != null) {
+            var fix = locationGate.normalize(req.location());
+            s.setAnchorLat(BigDecimal.valueOf(fix.lat()).setScale(6, RoundingMode.HALF_UP));
+            s.setAnchorLng(BigDecimal.valueOf(fix.lng()).setScale(6, RoundingMode.HALF_UP));
+            s.setAnchorAccuracyM(fix.accuracyM());
+            s.setAnchorCoordSystem(fix.coordSystem());
+            s.setAnchorAt(now);
+        }
+
         sessionMapper.insert(s);
 
         // 快照应到名单：班级在读学生 ∪ 该课程授权学生（CR-026），UNION 天然去重。
@@ -205,7 +230,8 @@ public class SessionService {
                 counts.getOrDefault("LATE", 0L),
                 // ABSENT 优先用实际记录数；会话未关闭时还没有补缺勤，显示剩余人数更直观
                 counts.getOrDefault("ABSENT", 0L),
-                s.getClosedAt(), s.getCreatedAt());
+                s.getClosedAt(), s.getCreatedAt(),
+                s.getAnchorLat(), s.getAnchorLng(), s.getRadiusM(), s.getLocationRequired());
     }
 
     /** 控制器取单个会话时用；不暴露实体。 */

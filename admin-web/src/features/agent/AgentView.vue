@@ -9,6 +9,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api, messageOf } from '@/shared/api/client'
+import { currentPosition, GeoError, geoMessage, type GeoFix } from '@/shared/utils/geolocation'
 import type { AgentCode } from '@/shared/api/types'
 
 const agentUrl = ref('')
@@ -17,6 +18,10 @@ const left = ref(0)
 const loaded = ref(false)
 const blocked = ref(false)
 const connecting = ref(false)
+// CR-030：助手发起的签到要用教师当前位置做围栏圆心。
+// Streamlit 自己拿不到 GPS，只能在打开它之前由管理端采集，随发码请求提交。
+const geo = ref<GeoFix | null>(null)
+const geoError = ref('')
 let ticker: number | undefined
 let watchdog: number | undefined
 
@@ -30,13 +35,37 @@ const quickQuestions = [
   '帮我给计算机 2024 级 1 班发起高等数学（上）签到'
 ]
 
+async function captureFix(): Promise<GeoFix | null> {
+  try {
+    const fix = await currentPosition(6000)
+    geo.value = fix
+    geoError.value = ''
+    return fix
+  } catch (err) {
+    geo.value = null
+    geoError.value = err instanceof GeoError ? geoMessage(err.reason) : '暂时无法获取位置'
+    return null
+  }
+}
+
 async function connect(question?: string) {
   connecting.value = true
   loaded.value = false
   blocked.value = false
   window.clearTimeout(watchdog)
   try {
-    const data = await api.post<AgentCode>('/api/v1/agent/session')
+    // 先定位再换 code：code 只有 60 秒，等 GPS 回来再申请才不会在慢设备上过期
+    const fix = await captureFix()
+    // 定位随发码请求提交，由服务端随 code 暂存、换票时交回 Streamlit。
+    // 不拼进 URL：nginx 的 access_log 会原样记录 query string。
+    const data = await api.post<AgentCode>('/api/v1/agent/session', fix ? {
+      location: {
+        lat: fix.lat,
+        lng: fix.lng,
+        accuracyM: fix.accuracyM,
+        coordSystem: fix.coordSystem
+      }
+    } : undefined)
     expiresAt.value = data.expiresAt
     // 服务端给的是 /agent/?code=...，追加 q 让 Streamlit 直接把这句话发出去
     const url = new URL(data.agentUrl, location.origin)
@@ -88,11 +117,26 @@ onBeforeUnmount(() => {
     <div class="page-head">
       <h2>智能助手</h2>
       <div class="ops">
+        <el-tag v-if="geo" size="small" type="success" effect="plain">
+          定位已就绪{{ geo.accuracyM != null ? ` ±${geo.accuracyM}m` : '' }}
+        </el-tag>
+        <el-tag v-else-if="geoError" size="small" type="warning" effect="plain">无定位</el-tag>
         <span class="ttl">凭证 {{ left }}s</span>
         <el-button size="small" :loading="connecting" @click="connect()">重新连接</el-button>
         <el-button size="small" @click="openNewTab">新标签页打开</el-button>
       </div>
     </div>
+
+    <el-alert
+      v-if="geoError"
+      type="warning"
+      show-icon
+      :closable="false"
+      style="margin-bottom: 10px"
+    >
+      未获取到定位（{{ geoError }}）。助手发起的签到需要位置校验，没有定位会被拒绝；
+      可点「重新连接」重试，或改用「发起签到」页手动定位。
+    </el-alert>
 
     <div class="quick">
       <span class="label">快捷问句</span>

@@ -53,4 +53,21 @@ class ParamsTest {
         Params p = Params.of(Map.of("sessionId", "42", "reason", "x"), SCHEMA);
         assertEquals(42L, p.requireLng("sessionId"));
     }
+
+    @Test
+    @DisplayName("经纬度按十进制读，不让 39.9042 变成浮点尾巴（CR-030 锚点）")
+    void readsDecimalWithoutFloatNoise() {
+        Map<String, Object> schema = ToolSpec.object(Map.of(
+                "lat", ToolSpec.number("纬度", -90, 90)), List.of("lat"));
+        Params p = Params.of(Map.of("lat", 39.9042), schema);
+        assertEquals("39.9042", p.decimal("lat").toPlainString());
+    }
+
+    @Test
+    @DisplayName("超出范围的纬度在 schema 层被拒，不进 SQL（CR-030 锚点）")
+    void rejectsOutOfRangeDecimal() {
+        Map<String, Object> schema = ToolSpec.object(Map.of(
+                "lat", ToolSpec.number("纬度", -90, 90)), List.of("lat"));
+        assertThrows(BizException.class, () -> Params.of(Map.of("lat", 91), schema));
+    }
 }

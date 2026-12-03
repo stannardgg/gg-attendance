@@ -164,7 +164,10 @@ public class QueryTools {
         Map<String, Object> schema = ToolSpec.object(Map.of("sessionId", ToolSpec.int64("会话 id")),
                 List.of("sessionId"));
         return ToolSpec.builder("get_session_summary", "L0", "查询单场签到汇总")
-                .description("一场签到的应到/实到/迟到/缺勤与出勤率。出勤率 =(PRESENT+LATE)/应到。")
+                .description("一场签到的应到/实到/迟到/缺勤与出勤率。出勤率 =(PRESENT+LATE)/应到。"
+                        + "同时返回该场的签到位置：locationRequired/radiusM/anchorLat/anchorLng。"
+                        + "用户问「签到在哪/范围多大/我离得远不远」时先调本工具拿锚点，"
+                        + "需要地址或距离再用 geo_* 工具（坐标系统一为 WGS84）。")
                 .params(schema)
                 .returns(Map.of("type", "object"))
                 .read((ctx, raw) -> {
@@ -189,6 +192,12 @@ public class QueryTools {
                     data.put("leave", counts.getOrDefault("LEAVE", 0L));
                     data.put("exempt", counts.getOrDefault("EXEMPT", 0L));
                     data.put("rate", rate(present + late, total));
+                    // CR-030：位置信息随汇总下发，模型才能回答「在哪签到/范围多大」，
+                    // 并把锚点交给 geo_* 工具换算成地址或距离
+                    data.put("locationRequired", s.get("locationRequired"));
+                    data.put("radiusM", s.get("radiusM"));
+                    data.put("anchorLat", s.get("anchorLat"));
+                    data.put("anchorLng", s.get("anchorLng"));
                     return AgentDtos.ToolResult.single(data);
                 })
                 .build();
@@ -529,7 +538,9 @@ public class QueryTools {
         Map<String, Object> s = queryOne("""
                 SELECT s.id AS session_id, s.class_id AS class_id, s.course_id AS course_id,
                        cg.name AS class_name, c.name AS course_name, s.status AS status,
-                       s.start_at AS start_at, s.end_at AS end_at, s.title AS title
+                       s.start_at AS start_at, s.end_at AS end_at, s.title AS title,
+                       s.location_required AS location_required, s.radius_m AS radius_m,
+                       s.anchor_lat AS anchor_lat, s.anchor_lng AS anchor_lng
                 FROM checkin_session s
                 LEFT JOIN class_group cg ON cg.id = s.class_id
                 LEFT JOIN course c ON c.id = s.course_id

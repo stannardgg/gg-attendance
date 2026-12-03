@@ -19,7 +19,11 @@ log = logging.getLogger(__name__)
 
 
 def exchange_code(code: str) -> dict[str, Any]:
-    """返回 {"token": ..., "profile": {...}}。失败抛 ToolError，由界面提示。"""
+    """返回 {"token": ..., "profile": {...}, "location": {...}|None}。
+
+    `location` 是管理端在发码时一并提交的教师定位（CR-030）。它随 code 存在
+    服务端，不经过 URL，因此不会出现在 nginx 日志里。缺失表示未授权或已过期。
+    """
     url = f"{settings.java_base_url}/internal/agent/sso/exchange"
     try:
         with httpx.Client(timeout=10) as client:
@@ -45,5 +49,9 @@ def exchange_code(code: str) -> dict[str, Any]:
     if not token:
         raise ToolError("FA-1002", "登录已失效")
     profile = dict(data.get("profile") or {})
-    log.info("sso-exchange-ok account=%s role=%s", profile.get("accountId"), profile.get("role"))
-    return {"token": token, "profile": profile}
+    location = data.get("location")
+    if not isinstance(location, dict):
+        location = None
+    log.info("sso-exchange-ok account=%s role=%s geo=%s",
+             profile.get("accountId"), profile.get("role"), bool(location))
+    return {"token": token, "profile": profile, "location": location}

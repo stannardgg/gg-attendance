@@ -14,6 +14,7 @@ import com.fa.org.app.ClassService;
 import com.fa.org.app.CourseService;
 import com.fa.org.app.StudentService;
 import java.io.ByteArrayInputStream;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -75,11 +76,21 @@ public class WriteTools {
                 "classId", ToolSpec.int64("班级"),
                 "courseId", ToolSpec.int64("课程"),
                 "title", ToolSpec.str("会话标题"),
-                "durationMinutes", ToolSpec.integer("时长（分钟）"),
-                "lateAfterSec", ToolSpec.integer("迟到阈值（秒）")),
+                "durationMinutes", ToolSpec.integer("时长（分钟）", 1, 240),
+                "lateAfterSec", ToolSpec.integer("迟到阈值（秒）", 0, 7200),
+                // CR-030：锚点由 Agent 进程用教师浏览器定位注入（见 common.apply_location），
+                // 模型不掌握真实坐标。写进 schema 是因为 additionalProperties=false 会拒掉
+                // 未知字段；描述里明确「不要自己填」，注入时也会覆盖。
+                "anchorLat", ToolSpec.number("围栏圆心纬度（WGS84，系统注入，不要自己填）", -90, 90),
+                "anchorLng", ToolSpec.number("围栏圆心经度（WGS84，系统注入，不要自己填）", -180, 180),
+                "anchorAccuracyM", ToolSpec.integer("圆心定位精度（米，系统注入）", 0, 100000),
+                "anchorCoordSystem", ToolSpec.enums("圆心坐标系（系统注入）", List.of("WGS84", "GCJ02")),
+                "radiusM", ToolSpec.integer("允许签到半径（米）", 20, 1000)),
                 List.of("classId", "courseId", "title", "durationMinutes"));
         return ToolSpec.builder("create_session", "L2", "发起签到")
-                .description("为「班级 × 课程」创建一场签到会话，应到名单在创建时冻结。")
+                .description("为「班级 × 课程」创建一场签到会话，应到名单在创建时冻结。"
+                        + "系统会自动带上教师当前定位作为围栏圆心并强制校验，"
+                        + "不要向用户索要经纬度。")
                 .undoable("撤销 = 取消该会话（CANCELLED），不产生考勤")
                 .params(schema)
                 .returns(Map.of("type", "object"))
@@ -102,9 +113,16 @@ public class WriteTools {
                     if (!"ACTIVE".equals(clazz.get("status")) || !"ACTIVE".equals(course.get("status"))) {
                         throw new BizException(ErrorCode.ORG_ARCHIVED, "班级或课程已归档，不能发起签到");
                     }
+                    // 没有锚点就不要让老师点确认：预览阶段就失败，比确认后报错少一次无效操作。
+                    // 也不能在这里改成「不校验」——那会把业主口径悄悄降级。
+                    if (p.decimal("anchorLat") == null || p.decimal("anchorLng") == null) {
+                        throw new BizException(ErrorCode.LOCATION_UNAVAILABLE);
+                    }
                     long expected = queries.expectedCount0(classId);
                     int minutes = p.integer("durationMinutes", 10);
                     int lateAfter = p.integer("lateAfterSec", 300);
+                    int radius = p.integer("radiusM", 200);
+                    Integer accuracy = p.integer("anchorAccuracyM", null);
                     LocalDateTime now = LocalDateTime.now();
                     List<AgentDtos.FieldDiff> diffs = List.of(
                             new AgentDtos.FieldDiff("status", "会话状态", "不存在", "ACTIVE"),
@@ -112,7 +130,10 @@ public class WriteTools {
                             new AgentDtos.FieldDiff("endAt", "结束时间", "-",
                                     now.plusMinutes(minutes).toString()),
                             new AgentDtos.FieldDiff("lateAfterSec", "迟到阈值", "-", lateAfter + " 秒"),
-                            new AgentDtos.FieldDiff("expectedCount", "应到人数", "-", expected + " 人"));
+                            new AgentDtos.FieldDiff("expectedCount", "应到人数", "-", expected + " 人"),
+                            new AgentDtos.FieldDiff("location", "位置校验", "-",
+                                    "以你当前位置为圆心，半径 " + radius + " 米"
+                                            + (accuracy == null ? "" : "（定位精度约 " + accuracy + " 米）")));
                     AgentDtos.Preview preview = new AgentDtos.Preview(
                             "发起一场签到",
                             clazz.get("name") + " × " + course.get("name"),
@@ -124,9 +145,21 @@ public class WriteTools {
                 })
                 .exec((ctx, raw) -> {
                     Params p = Params.of(raw, schema);
+                    BigDecimal anchorLat = p.decimal("anchorLat");
+                    BigDecimal anchorLng = p.decimal("anchorLng");
+                    if (anchorLat == null || anchorLng == null) {
+                        // 预览与执行之间定位过期/丢失：宁可失败，不静默取消校验
+                        throw new BizException(ErrorCode.LOCATION_UNAVAILABLE);
+                    }
                     CheckinDtos.Session created = sessionService.create(new CheckinDtos.CreateReq(
                             p.requireLng("classId"), p.requireLng("courseId"), p.requireStr("title"),
-                            p.integer("durationMinutes", 10), p.integer("lateAfterSec", 300), true));
+                            p.integer("durationMinutes", 10), p.integer("lateAfterSec", 300), true,
+                            new CheckinDtos.LocationReq(anchorLat, anchorLng,
+                                    p.integer("anchorAccuracyM", null), p.str("anchorCoordSystem")),
+                            p.integer("radiusM", 200),
+                            // 智能助手发起的一律开启校验：教师要放弃校验请用「发起签到」页，
+                            // 那里有显式开关，模型没有机会把它关掉。
+                            true));
                     Map<String, Object> data = new LinkedHashMap<>();
                     data.put("sessionId", created.id());
                     data.put("title", created.title());

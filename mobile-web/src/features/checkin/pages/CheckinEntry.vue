@@ -16,14 +16,17 @@ import { refreshFaceStatus } from '@/shared/store/auth'
 import { mmss } from '@/shared/utils'
 import type { ActiveSession, JoinData } from '@/shared/api/types'
 import { setJoin } from '../store'
+import { currentPosition } from '../composables/useGeolocation'
 
 const route = useRoute()
 const router = useRouter()
 
 const sid = ref(Number(route.query.sid))
 const loading = ref(true)
+const locating = ref(false)
 const failCode = ref('')
 const failText = ref('')
+const failedSid = ref(0)
 const sessions = ref<ActiveSession[]>([])
 
 const hasSession = computed(() => Number.isFinite(sid.value) && sid.value > 0)
@@ -35,11 +38,21 @@ async function join(target = sid.value) {
     return
   }
   loading.value = true
+  locating.value = true
   failCode.value = ''
   failText.value = ''
+  failedSid.value = target
   try {
-    // 无请求体：学生身份来自登录态，会话来自路径
-    const data = await api.post<JoinData>(`/api/v1/mobile/sessions/${target}/join`)
+    // CR-030：先取一次定位再换票。取不到也照常请求 —— 本场是否强制位置
+    // 由服务端按会话配置决定（必填时返回 FA-3010），客户端不替服务端做判断。
+    const fix = await currentPosition({ timeoutMs: 8000 })
+      .catch(() => null)
+      .finally(() => { locating.value = false })
+    // 无请求体时后端按「未提供位置」处理；有定位才带 location
+    const data = await api.post<JoinData>(
+      `/api/v1/mobile/sessions/${target}/join`,
+      fix ? { location: fix } : undefined
+    )
     sid.value = target
     setJoin(target, data)
     // 人脸状态在入口处核实一次：审核被驳回的学生不该走到采集页才失败
@@ -120,18 +133,30 @@ const advice: Record<string, string> = {
   'FA-3003': '你已经签过了，不用重复签。',
   'FA-3004': '这场的应到名单里没有你，说明你不是这个班的学生。请联系任课老师核对名单。',
   'FA-3005': '本场签到的识别失败次数已达上限，不能再刷脸了。',
+  'FA-3010': '没有拿到你的位置。请允许浏览器定位，或到窗边、室外后重试。',
+  'FA-3011': '你和老师不在同一个范围内。请回到教室附近再签。',
+  'FA-3012': '定位精度太差，系统无法判断你是否在现场。请到窗边或室外重试。',
   'FA-4006': '人脸档案未通过审核，先采集并通过审核。',
   'FA-5001': '你已提交本次申诉，等老师处理即可，这场不用再签到。'
 }
 
 /** 失败次数达上限时，入口页直接给申诉按钮：这是该场次唯一有意义的动作 */
 const canAppealHere = computed(() => failCode.value === 'FA-3005' && hasSession.value)
+
+/** 定位类失败给「重新定位」按钮：让学生原地重试，而不是回首页再点一遍 */
+const canRetryLocation = computed(() =>
+  ['FA-3010', 'FA-3011', 'FA-3012'].includes(failCode.value) && failedSid.value > 0
+)
+
+function retryWithLocation() {
+  if (failedSid.value > 0) void join(failedSid.value)
+}
 </script>
 
 <template>
   <div class="page">
     <div v-if="loading" class="center" style="height: 60vh">
-      <van-loading size="24">正在进入签到…</van-loading>
+      <van-loading size="24">{{ locating ? '正在获取位置…' : '正在进入签到…' }}</van-loading>
     </div>
 
     <!-- 换不到票据：按错误码给不同的下一步 -->
@@ -151,6 +176,13 @@ const canAppealHere = computed(() => failCode.value === 'FA-3005' && hasSession.
         <div v-if="canAppealHere" style="margin: 0 16px 14px">
           <van-button round block type="primary" @click="router.push(`/appeal/${sid}`)">
             提交申诉，让老师核对
+          </van-button>
+        </div>
+
+        <!-- 定位类失败：原地重试比回首页再点一次少两步，也避免学生以为「签不了」 -->
+        <div v-if="canRetryLocation" style="margin: 0 16px 14px">
+          <van-button round block type="primary" @click="retryWithLocation">
+            重新定位并进入
           </van-button>
         </div>
       </template>

@@ -57,6 +57,14 @@ class Settings:
     confirm_ttl_sec: int
     undo_window_sec: int
 
+    # CR-030：定位 MCP（Streamable HTTP）地址。为空表示不启用，
+    # geo_* 工具不会出现在 prompt 里，主链路完全不受影响。
+    # 必须放在所有无默认值字段之后（dataclass 约束）。
+    geo_mcp_url: str = ""
+    # CR-030：教师浏览器定位的有效期。锚点是围栏圆心，拿几小时前的坐标
+    # 当圆心比不校验更糟——过期后不注入锚点，创建签到会被明确拒绝。
+    geo_max_age_sec: int = 1800
+
     @property
     def llm_enabled(self) -> bool:
         """没有 Key 就是没配模型。空字符串也算没配——避免"配了个空值还去请求"的行为。"""
@@ -87,6 +95,8 @@ def load_settings() -> Settings:
         recursion_limit=_int("GRAPH_RECURSION_LIMIT", 12),
         tool_timeout_sec=_int("TOOL_TIMEOUT_SEC", 8),
         tool_max_retry=_int("TOOL_MAX_RETRY", 1),
+        geo_mcp_url=os.getenv("GEO_MCP_URL", "").strip(),
+        geo_max_age_sec=_int("GEO_MAX_AGE_SEC", 1800),
         level_l0=_bool("AGENT_LEVEL_L0", True),
         level_l1=_bool("AGENT_LEVEL_L1", True),
         level_l2=_bool("AGENT_LEVEL_L2", True),

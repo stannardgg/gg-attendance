@@ -80,9 +80,16 @@ def approve_face(admin: Client, student_id: int) -> None:
 
 # ---------------- 签到 ----------------
 def start_session(teacher: Client, class_id: int, course_id: int, title: str = "验收签到",
-                  duration: int = 30, late_after_sec: int | None = None) -> dict:
+                  duration: int = 30, late_after_sec: int | None = None,
+                  location: dict | None = None, location_required: bool = False,
+                  radius_m: int = 200) -> dict:
+    # CR-030：默认关闭位置校验 —— e2e 跑在容器/CI 里没有 GPS，
+    # 需要验证围栏的场景显式传 location + location_required=True。
     body = {"classId": class_id, "courseId": course_id, "title": title,
-            "durationMinutes": duration}
+            "durationMinutes": duration, "locationRequired": location_required,
+            "radiusM": radius_m}
+    if location is not None:
+        body["location"] = location
     if late_after_sec is not None:
         body["lateAfterSec"] = late_after_sec
     r = teacher.ok("/api/v1/admin/sessions", body)
@@ -90,9 +97,10 @@ def start_session(teacher: Client, class_id: int, course_id: int, title: str = "
             "classId": r.data.get("classId"), "courseId": r.data.get("courseId")}
 
 
-def join(student: Client, sid: int):
-    """无请求体：身份来自 JWT，会话来自路径。"""
-    return student.post(f"/api/v1/mobile/sessions/{sid}/join")
+def join(student: Client, sid: int, location: dict | None = None):
+    """身份来自 JWT，会话来自路径；location 可选（CR-030）。"""
+    return student.post(f"/api/v1/mobile/sessions/{sid}/join",
+                        {"location": location} if location else None)
 
 
 def attendance_of(student: Client, sid: int):

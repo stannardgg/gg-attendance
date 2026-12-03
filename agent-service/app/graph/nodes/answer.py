@@ -215,7 +215,10 @@ def _citations(results: list[dict[str, Any]]) -> str:
     parts = []
     for item in results:
         params = item.get("params") or {}
-        cond = "、".join(f"{k}={v}" for k, v in params.items()) or "无条件"
+        # 锚点是教师的精确位置，且引用会进聊天记录与历史会话。
+        # 它只用于服务端围栏判定，没有必要在这里复述一遍。
+        shown = {k: v for k, v in params.items() if not str(k).startswith("anchor")}
+        cond = "、".join(f"{k}={v}" for k, v in shown.items()) or "无条件"
         count = _count(item.get("result"), item.get("error"))
         parts.append(f"{item['tool']} / {cond} / 命中 {count} 条")
     return "数据来源：" + "；".join(parts)

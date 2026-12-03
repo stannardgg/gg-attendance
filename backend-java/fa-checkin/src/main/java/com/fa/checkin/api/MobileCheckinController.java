@@ -4,6 +4,7 @@ import com.fa.checkin.api.dto.CheckinDtos;
 import com.fa.checkin.app.CheckinAttemptService;
 import com.fa.checkin.app.CheckinService;
 import com.fa.checkin.app.CheckinTicketService;
+import com.fa.checkin.app.LocationGate;
 import com.fa.checkin.app.SessionService;
 import com.fa.checkin.domain.CheckinSession;
 import com.fa.checkin.infra.AttendanceMapper;
@@ -23,6 +24,7 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -52,11 +54,12 @@ public class MobileCheckinController {
     private final CheckinAttemptService attempts;
     private final NameLookup nameLookup;
     private final JdbcTemplate jdbc;
+    private final LocationGate locationGate;
 
     public MobileCheckinController(SessionService sessionService, SessionMapper sessionMapper,
                                    AttendanceMapper attendanceMapper, CheckinTicketService tickets,
                                    CheckinService checkinService, CheckinAttemptService attempts,
-                                   NameLookup nameLookup, JdbcTemplate jdbc) {
+                                   NameLookup nameLookup, JdbcTemplate jdbc, LocationGate locationGate) {
         this.sessionService = sessionService;
         this.sessionMapper = sessionMapper;
         this.attendanceMapper = attendanceMapper;
@@ -65,6 +68,7 @@ public class MobileCheckinController {
         this.attempts = attempts;
         this.nameLookup = nameLookup;
         this.jdbc = jdbc;
+        this.locationGate = locationGate;
     }
 
     /**
@@ -155,12 +159,14 @@ public class MobileCheckinController {
     /**
      * 进入签到并领取票据。
      *
-     * <p>无请求体：学生身份来自 JWT，会话来自路径参数。六道便宜的前置检查：
-     * 会话窗口、应到名单、已签到、待处理申诉、识别失败上限（CR-023）、人脸档案可用。
-     * 其中「已提交待处理申诉」与「已签到」同级互斥：两者都意味着这场不需要再刷脸。
+     * <p>身份来自 JWT，会话来自路径参数；请求体可选，只用来携带一次定位结果（CR-030）。
+     * 位置校验放在发票之前：学生不必先花 30 秒刷脸，才发现自己不在范围内。
+     * 位置缺失/超范围/精度不足分别以 FA-3010/3011/3012 拒绝，文案在 ErrorCode 里统一。
      */
     @PostMapping("/sessions/{sid}/join")
-    public Result<CheckinDtos.JoinData> join(@PathVariable long sid) {
+    public Result<CheckinDtos.JoinData> join(
+            @PathVariable long sid,
+            @RequestBody(required = false) CheckinDtos.JoinReq body) {
         var user = SecurityUtils.current();
         CheckinSession s = sessionService.require(sid);
         if (!"ACTIVE".equals(s.getStatus()) || !s.getEndAt().isAfter(LocalDateTime.now())) {
@@ -205,6 +211,10 @@ public class MobileCheckinController {
             // 只保留刷脸通道：没有人脸档案就没有任何可用的签到方式
             throw new BizException(ErrorCode.FACE_NOT_ACTIVE);
         }
+
+        // CR-030：位置校验放在最后一道。前面几道都是「你没资格来」，
+        // 这一道是「你来了但不在现场」——语义不同，错误码也必须不同。
+        locationGate.enforce(s, body == null ? null : body.location(), user.studentId());
 
         var cls = nameLookup.classNames(List.of(s.getClassId()));
         var crs = nameLookup.courseNames(List.of(s.getCourseId()));

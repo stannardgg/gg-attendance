@@ -2,6 +2,7 @@ package com.fa.agent.app.tools;
 
 import com.fa.common.error.BizException;
 import com.fa.common.error.ErrorCode;
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
@@ -164,6 +165,33 @@ public final class Params {
     public Integer integer(String key, Integer defaultValue) {
         Long v = lng(key);
         return v == null ? defaultValue : v.intValue();
+    }
+
+    /**
+     * 十进制数。经纬度必须用 BigDecimal 传：先过 double 再转会把
+     * {@code 39.9042} 变成 {@code 39.904199999999998}，虽然入库会裁到 6 位，
+     * 但参数摘要（paramsHash）与预览展示都会带上这串尾巴。
+     */
+    public BigDecimal decimal(String key) {
+        Object v = raw.get(key);
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof BigDecimal b) {
+            return b;
+        }
+        if (v instanceof Number n) {
+            return new BigDecimal(n.toString());
+        }
+        String s = String.valueOf(v).trim();
+        if (s.isEmpty()) {
+            return null;
+        }
+        try {
+            return new BigDecimal(s);
+        } catch (NumberFormatException e) {
+            throw invalid("参数 " + key + " 必须是数字");
+        }
     }
 
     public Boolean bool(String key, Boolean defaultValue) {

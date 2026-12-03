@@ -3,6 +3,7 @@ package com.fa.checkin.domain;
 import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import lombok.Data;
 
@@ -45,4 +46,26 @@ public class CheckinSession {
     private Boolean allowAppeal;
     private LocalDateTime closedAt;
     private LocalDateTime createdAt;
+
+    // ---------------- 地理围栏（CR-030） ----------------
+
+    /** 教师发起时的纬度（WGS84）。为空表示本场未设锚点。 */
+    private BigDecimal anchorLat;
+
+    /** 教师发起时的经度（WGS84）。 */
+    private BigDecimal anchorLng;
+
+    /** 教师端自报精度（米），仅留痕，不参与判定。 */
+    private Integer anchorAccuracyM;
+
+    /** 锚点原始坐标系留痕：WGS84 / GCJ02。业务判定一律用已归一的 anchorLat/Lng。 */
+    private String anchorCoordSystem;
+
+    private LocalDateTime anchorAt;
+
+    /** 允许签到半径（米）。 */
+    private Integer radiusM;
+
+    /** 是否强制校验位置。0 时只记录学生位置，不拦截。 */
+    private Boolean locationRequired;
 }

@@ -169,6 +169,15 @@ public record ToolSpec(String name,
         return Map.of("type", "integer", "description", description);
     }
 
+    /** 带上下界的整数。内部工具直接调用 SessionService，绕过了 Bean Validation，边界只能在这里给。 */
+    public static Map<String, Object> integer(String description, int min, int max) {
+        return Map.of("type", "integer", "description", description, "minimum", min, "maximum", max);
+    }
+
+    public static Map<String, Object> number(String description, double min, double max) {
+        return Map.of("type", "number", "description", description, "minimum", min, "maximum", max);
+    }
+
     public static Map<String, Object> date(String description) {
         return Map.of("type", "string", "format", "date", "description", description);
     }

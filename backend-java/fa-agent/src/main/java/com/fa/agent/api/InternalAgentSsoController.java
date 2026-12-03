@@ -32,12 +32,13 @@ public class InternalAgentSsoController {
     public record ExchangeReq(String code) {
     }
 
-    public record ExchangeResp(String token, Map<String, Object> profile) {
+    public record ExchangeResp(String token, Map<String, Object> profile,
+                               Map<String, Object> location) {
     }
 
     @PostMapping("/exchange")
     public Result<ExchangeResp> exchange(@RequestBody ExchangeReq req) {
         var result = sso.exchange(req.code());
-        return Result.ok(new ExchangeResp(result.token(), result.profile()));
+        return Result.ok(new ExchangeResp(result.token(), result.profile(), result.location()));
     }
 }

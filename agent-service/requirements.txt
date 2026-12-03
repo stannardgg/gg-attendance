@@ -5,4 +5,8 @@ langgraph-checkpoint==4.3.2
 streamlit==1.67.0
 httpx==0.28.1
 redis==8.1.0
+# CR-030：定位 MCP 客户端（Streamable HTTP）。未配置 GEO_MCP_URL 时不会被导入，
+# 但镜像里必须有，否则功能一旦启用就只能在运行时才发现缺少依赖。
+# 固定在 1.x：2.x 已把传输层改名 streamable_http_client 并引入 httpx2，升级需单独验证。
+mcp==1.30.0
 pytest==9.2.0

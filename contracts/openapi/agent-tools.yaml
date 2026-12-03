@@ -428,6 +428,22 @@ tools:
         title: { type: string, maxLength: 120 }
         durationMinutes: { type: integer, minimum: 1, maximum: 240 }
         lateAfterSec: { type: integer, minimum: 0, maximum: 7200, default: 300 }
+        # CR-030：围栏圆心。锚点由 Agent 进程用教师浏览器定位注入，
+        # 模型不掌握真实坐标；写进 schema 是因为 additionalProperties=false
+        # 会拒掉未知字段，注入时也会覆盖模型可能编造的值。
+        anchorLat:
+          type: number
+          minimum: -90
+          maximum: 90
+          description: 围栏圆心纬度（WGS84），系统注入，模型不要填写
+        anchorLng:
+          type: number
+          minimum: -180
+          maximum: 180
+          description: 围栏圆心经度（WGS84），系统注入，模型不要填写
+        anchorAccuracyM: { type: integer, minimum: 0, maximum: 100000, description: 圆心定位精度（米），系统注入 }
+        anchorCoordSystem: { type: string, enum: [WGS84, GCJ02], default: WGS84, description: 圆心坐标系，系统注入 }
+        radiusM: { type: integer, minimum: 20, maximum: 1000, default: 200, description: 允许签到半径（米） }
 
   - name: close_session
     level: L2
