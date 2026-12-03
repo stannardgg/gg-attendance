@@ -98,3 +98,17 @@ docker compose --env-file .env down    # 删容器，但数据卷保留，重建
 ## 许可
 
 内部项目，未授权请勿外传。
+
+### 数据库内容变更实时同步（原「应新增 Springcache 同步 redis」待办，已实现）
+
+已实现为管理端 WebSocket 变更通道 `/api/v1/admin/live?token=<JWT>`：fa-org 各写
+Service 在事务提交（AFTER_COMMIT）后广播 `EVT_*_CHANGED` 轻量事件（type + scope，
+如 `EVT_STUDENT_CHANGED` + `student:12`），在线教师/管理员的前端收到后按 scope
+refetch 当前页面。事件不含数据本体，数据权限仍由 GET 接口的 DataScope 把关；
+事务回滚不会产生事件；广播失败不影响业务。
+
+**刻意未引入 Spring Cache + Redis**：当前读路径每次直查 MySQL，没有业务数据缓存
+层，不存在需要「清理」的脏缓存。将来若给热点数据加 `@Cacheable`，才需在写路径
+配套失效（`@CacheEvict`）；多实例部署时用 Redis Pub/Sub 做跨实例事件总线。
+契约登记见 `contracts/openapi/java-api.yaml`（x-websocket-events），变更记录见
+CHANGELOG [Unreleased]。

@@ -1201,6 +1201,34 @@ paths:
           description: 协议升级成功
       x-websocket-events: [EVT_CHECKIN_SUCCESS, EVT_SESSION_CLOSED]
 
+  /api/v1/admin/live:
+    get:
+      tags: [admin-live]
+      summary: WebSocket 管理端数据变更通知
+      description: |
+        `101 Switching Protocols`，JWT 走 query `?token=`（浏览器限制，与大屏 live 同口径；
+        仅 TEACHER/ADMIN，登出令牌被黑名单拒绝）。
+        接到 `EVT_*_CHANGED` 轻量事件：`{type, scope, serverTime}`，如
+        `EVT_STUDENT_CHANGED` + `scope: student:12`。事件<b>不含数据本体</b>，
+        前端收到后按 scope refetch 当前页面，数据权限仍由 GET 接口的 DataScope 把关。
+        事件在数据库事务提交后才广播，回滚不会产生事件。**登记用，不参与代码生成。**
+      operationId: adminLiveWs
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '101':
+          description: 协议升级成功
+      x-websocket-events:
+        - EVT_CLASS_CHANGED
+        - EVT_STUDENT_CHANGED
+        - EVT_COURSE_CHANGED
+        - EVT_COURSE_GRANT_CHANGED
+        - EVT_TEACHER_SCOPE_CHANGED
+        - EVT_FACE_CHANGED
+
   # ===================================================================
   # admin · 考勤
   # ===================================================================
