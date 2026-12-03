@@ -2,8 +2,10 @@ package com.fa.agent.app;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fa.agent.api.dto.AgentSsoDtos;
 import com.fa.common.error.BizException;
 import com.fa.common.error.ErrorCode;
+import java.math.BigDecimal;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -24,6 +26,7 @@ import org.springframework.stereotype.Service;
  *
  * <p>code 里存的是调用方的 access token 原文（服务端 Redis，不落库、不进日志），
  * 因为 Agent 后续每个工具调用都要带 {@code X-User-Token} 代表这个用户。
+ * 可选的教师定位也放在同一份载荷里（CR-030）：坐标和令牌一样不该进访问日志。
  */
 @Service
 public class AgentSsoService {
@@ -51,10 +54,12 @@ public class AgentSsoService {
     public record CodeData(String code, String expiresAt, String agentUrl) {
     }
 
-    public record Exchanged(String token, Map<String, Object> profile) {
+    public record Exchanged(String token, Map<String, Object> profile,
+                            Map<String, Object> location) {
     }
 
-    public CodeData issue(String userToken, long accountId, String role) {
+    public CodeData issue(String userToken, long accountId, String role,
+                          AgentSsoDtos.Location location) {
         if (userToken == null || userToken.isBlank()) {
             throw new BizException(ErrorCode.TOKEN_INVALID, "缺少登录令牌");
         }
@@ -65,6 +70,10 @@ public class AgentSsoService {
         payload.put("token", userToken);
         payload.put("accountId", accountId);
         payload.put("role", role);
+        Map<String, Object> fix = sanitize(location);
+        if (fix != null) {
+            payload.put("location", fix);
+        }
         try {
             redis.opsForValue().set(PREFIX + code, objectMapper.writeValueAsString(payload), TTL);
         } catch (JsonProcessingException e) {
@@ -87,10 +96,38 @@ public class AgentSsoService {
         try {
             Map<String, Object> payload = objectMapper.readValue(raw, Map.class);
             String token = String.valueOf(payload.get("token"));
-            return new Exchanged(token, profileOf(token));
+            Map<String, Object> location = payload.get("location") instanceof Map<?, ?> m
+                    ? new LinkedHashMap<>((Map<String, Object>) m) : null;
+            return new Exchanged(token, profileOf(token), location);
         } catch (JsonProcessingException e) {
             throw new BizException(ErrorCode.TOKEN_INVALID, "code 已失效，请从管理端重新打开");
         }
+    }
+
+    /**
+     * 校验并收敛教师定位。非法值一律降级为「没传」：
+     * 打开助手是只读入口，不能因为一个坏坐标把人挡在门外。
+     */
+    static Map<String, Object> sanitize(AgentSsoDtos.Location location) {
+        if (location == null || location.lat() == null || location.lng() == null) {
+            return null;
+        }
+        BigDecimal lat = location.lat();
+        BigDecimal lng = location.lng();
+        if (lat.abs().compareTo(BigDecimal.valueOf(90)) > 0
+                || lng.abs().compareTo(BigDecimal.valueOf(180)) > 0) {
+            return null;
+        }
+        Map<String, Object> fix = new LinkedHashMap<>();
+        fix.put("lat", lat);
+        fix.put("lng", lng);
+        Integer accuracy = location.accuracyM();
+        if (accuracy != null && accuracy >= 0 && accuracy <= 100_000) {
+            fix.put("accuracyM", accuracy);
+        }
+        String system = location.coordSystem();
+        fix.put("coordSystem", "GCJ02".equalsIgnoreCase(system) ? "GCJ02" : "WGS84");
+        return fix;
     }
 
     /**

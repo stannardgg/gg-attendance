@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import time
 import uuid
 
 import streamlit as st
@@ -32,6 +33,18 @@ _history = HistoryStore(settings.history_url,
                         max_convs=settings.history_max_convs)
 
 
+def _active_location() -> tuple[dict | None, int | None]:
+    """当前可用的定位与采集时长（秒）。过期后返回 None，但保留 age 供界面提示。"""
+    fix = st.session_state.get("location")
+    if not fix:
+        return None, None
+    # 用单调时钟算新鲜度：NTP 校时不该让定位突然「过期」或「永不过期」
+    age = max(0, int(time.monotonic() - float(st.session_state.get("location_at") or 0)))
+    if age > settings.geo_max_age_sec:
+        return None, age
+    return fix, age
+
+
 def _bootstrap_identity() -> bool:
     if st.session_state.get("token"):
         return True
@@ -51,6 +64,12 @@ def _bootstrap_identity() -> bool:
     st.session_state["token"] = data["token"]
     st.session_state["user"] = data["profile"]
     st.session_state["messages"] = []
+    # CR-030：教师定位随一次性 code 从服务端交回，不在 URL 里（不进访问日志）。
+    # 以「换票时刻」为起点计算新鲜度，客户端时钟不参与判断。
+    location = data.get("location")
+    if isinstance(location, dict) and location.get("lat") is not None:
+        st.session_state["location"] = location
+        st.session_state["location_at"] = time.monotonic()
     if ask:
         st.session_state["auto_prompt"] = ask if isinstance(ask, str) else ask[0]
     st.session_state["session"] = AgentSession(
@@ -74,6 +93,7 @@ def main() -> None:
 
     user = st.session_state["user"]
     session = _ensure_session()
+    location, location_age = _active_location()
     messages: list[dict] = st.session_state.setdefault("messages", [])
     conv: str = st.session_state.get("conv") or uuid.uuid4().hex[:12]
     st.session_state["conv"] = conv
@@ -90,6 +110,8 @@ def main() -> None:
         current_conv=conv,
         on_open_history=_open_history,
         on_delete_history=_delete_history,
+        location=location,
+        location_age_sec=location_age,
     )
 
     render_history(messages)
@@ -125,7 +147,7 @@ def main() -> None:
         messages.append({"role": "user", "content": prompt})
         with st.spinner("查询中…"):
             result = session.ask(prompt, forced=st.session_state.pop("quick_forced", None),
-                                 history=prior)
+                                 history=prior, location=location)
         _append_result(messages, result)
         _history.save(account_id, conv, messages)
         st.rerun()

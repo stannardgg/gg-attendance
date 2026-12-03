@@ -74,6 +74,29 @@ def test_write_requires_confirm_and_db_unchanged(patch_graph, fake_tools, user):
     assert out["action_log_id"] is None
 
 
+def test_create_session_carries_browser_location(patch_graph, fake_tools, user):
+    """CR-030：定位经 state 注入到锚点参数；没有定位时留空，交给 Java 拒绝。"""
+    fake_tools.responses["create_session"] = {
+        "requiresConfirm": True, "confirmToken": "tk-geo",
+        "expiresAt": "2099-01-01T00:00:00",
+        "preview": {"actionLabel": "发起一场签到", "affectedCount": 3, "undoable": True},
+    }
+    forced = {"tool": "create_session", "write": True,
+              "params": {"classId": 1, "courseId": 1, "title": "t", "durationMinutes": 10}}
+
+    _session(user).ask("帮我发起签到", forced=dict(forced),
+                       location={"lat": 39.9042, "lng": 116.4074,
+                                 "accuracyM": 30, "coordSystem": "WGS84"})
+    sent = fake_tools.calls[-1]["params"]
+    assert sent["anchorLat"] == 39.9042
+    assert sent["anchorLng"] == 116.4074
+    assert sent["anchorAccuracyM"] == 30
+
+    fake_tools.calls.clear()
+    _session(user).ask("帮我发起签到", forced=dict(forced), location=None)
+    assert "anchorLat" not in fake_tools.calls[-1]["params"]
+
+
 def test_confirm_rejected_executes_nothing(patch_graph, fake_tools, user):
     fake_tools.responses["create_session"] = {
         "requiresConfirm": True, "confirmToken": "tk-1",

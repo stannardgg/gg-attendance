@@ -104,6 +104,47 @@ def apply_owner_teacher(tool: str, params: dict | None, user: dict | None) -> di
     return params
 
 
+# ------------------------------------------------------------------ 签到锚点
+# 教师发起的签到必须有圆心。没有锚点的「强制校验」会把全班挡在门外，
+# 而没有校验的签到又违背业主口径「学生必须和教师在一个范围内」——两种都不能静默发生。
+# 锚点只能来自教师浏览器（管理端在打开助手时采集，随会话链接带进来），
+# 模型既拿不到也绝不该编：所以这里把模型填的坐标一律清掉，只认浏览器那一份。
+
+LOCATION_TOOLS = frozenset({"create_session"})
+ANCHOR_KEYS = ("anchorLat", "anchorLng", "anchorAccuracyM", "anchorCoordSystem")
+
+
+def apply_location(tool: str, params: dict | None, location: dict | None,
+                   *, fill_only: bool = False) -> dict:
+    """把浏览器定位注入 `create_session` 的锚点参数。
+
+    `fill_only` 是确认路径用的：恢复检查点时 `pending.params` 已经带着
+    预览时定稿的锚点，此时若因为定位过期而清空或改写，paramsHash 就会变，
+    确认直接失败（FA-6003）。老师晚点了 60 秒，不该被迫重来一次。
+    """
+    params = dict(params or {})
+    if tool not in LOCATION_TOOLS:
+        return params
+    if fill_only and any(key in params for key in ANCHOR_KEYS):
+        return params
+    # 先清后填：模型可能在参数里塞坐标（用户随口说过某个位置），不能让它决定围栏圆心
+    for key in ANCHOR_KEYS:
+        params.pop(key, None)
+    loc = location or {}
+    lat, lng = loc.get("lat"), loc.get("lng")
+    if lat is None or lng is None:
+        # 留空。Java 侧 locationRequired 默认 true，会以 FA-3010 明确拒绝，
+        # 而不是把请求悄悄降级成「不校验位置」。
+        return params
+    params["anchorLat"] = float(lat)
+    params["anchorLng"] = float(lng)
+    accuracy = loc.get("accuracyM")
+    if accuracy is not None:
+        params["anchorAccuracyM"] = int(accuracy)
+    params["anchorCoordSystem"] = str(loc.get("coordSystem") or "WGS84")
+    return params
+
+
 def identity_text(user: dict | None) -> str:
     """给模型身份消息：把 ownerTeacherId 的口径按角色写死，别让模型自己发挥。"""
     u = user or {}

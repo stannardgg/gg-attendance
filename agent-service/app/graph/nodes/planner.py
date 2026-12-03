@@ -20,6 +20,7 @@ from app.graph.state import AgentState
 from app.llm.client import LlmUnavailable, chat
 from app.llm.prompts import SYSTEM_PROMPT
 from app.tools.catalog import ToolError, fetch_catalog_cached
+from app.tools.geo_mcp import is_geo_tool, specs as geo_tool_specs
 from app.tools.naming import compact, describe, find_all_in_text, pick, variants
 from app.tools.registry import NameResolver
 
@@ -644,6 +645,9 @@ def _llm_plan(state: AgentState, text: str, steps: int) -> dict:
         }
         for spec in catalog.tools.values()
     ]
+    # CR-030：定位 MCP 是只读公开数据，走独立白名单，不进 Java catalog。
+    # 未配置 GEO_MCP_URL 时返回空列表，等同于功能不存在。
+    tools.extend(geo_tool_specs())
     done = [f"{r['tool']}({r['params']}) → {_brief(r['result'])}" for r in state.get("tool_results") or []]
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -674,10 +678,11 @@ def _llm_plan(state: AgentState, text: str, steps: int) -> dict:
         return {"plan": [], "answer": reply.content or guide_text()}
     call = reply.tool_calls[0]
     spec = catalog.tools.get(call.name)
-    if spec is None:
+    if spec is None and not is_geo_tool(call.name):
         return {"plan": [], "answer": "我不确定该查哪张表，能说得更具体一点吗？"}
     return {"plan": [{"tool": call.name, "params": call.arguments,
-                      "id": call.id or uuid.uuid4().hex, "write": bool(spec.get("requiresConfirm"))}],
+                      "id": call.id or uuid.uuid4().hex,
+                      "write": bool(spec.get("requiresConfirm")) if spec else False}],
             "steps": steps + 1}
 
 

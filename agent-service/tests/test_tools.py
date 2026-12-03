@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import datetime as dt
 
-from app.graph.common import OWNER_TEACHER_TOOLS, apply_owner_teacher, identity_text
+from app.graph.common import (OWNER_TEACHER_TOOLS, apply_location, apply_owner_teacher,
+                              identity_text)
 from app.graph.nodes.answer import _citations, _describe
 from app.graph.nodes.planner import _clean, _looks_like_create, parse_create_target
 from app.graph.nodes.router import _classify
@@ -198,6 +199,16 @@ def test_found_false_citation_is_zero():
     assert "命中 0 条" in text
 
 
+def test_citation_hides_anchor_coordinates():
+    """锚点坐标不进「数据来源」：引用会进聊天记录，教师的精确位置没必要复述。"""
+    text = _citations([{"tool": "create_session",
+                        "params": {"classId": 1, "anchorLat": 39.9042,
+                                   "anchorLng": 116.4074, "anchorAccuracyM": 25},
+                        "result": {"sessionId": 9}}])
+    assert "classId=1" in text
+    assert "anchor" not in text and "39.9042" not in text
+
+
 def test_export_citation_counts_rows():
     """导出的「命中条数」是数据行数，不是 1 个文件。"""
     text = _citations([{"tool": "export_attendance",
@@ -281,6 +292,49 @@ def test_owner_teacher_params_are_copied_not_mutated():
     original = {"code": "X"}
     out = apply_owner_teacher("create_class", original, user)
     assert "ownerTeacherId" not in original and out["ownerTeacherId"] == 3
+
+
+def test_location_injected_into_create_session():
+    """浏览器定位 → 锚点参数。坐标保留 6 位小数由 Java 入库时统一处理。"""
+    fix = {"lat": 39.9042, "lng": 116.4074, "accuracyM": 35, "coordSystem": "WGS84"}
+    out = apply_location("create_session", {"classId": 1, "courseId": 2}, fix)
+    assert out["anchorLat"] == 39.9042
+    assert out["anchorLng"] == 116.4074
+    assert out["anchorAccuracyM"] == 35
+    assert out["anchorCoordSystem"] == "WGS84"
+
+
+def test_location_overwrites_model_supplied_anchor():
+    """模型自己填的坐标一律清掉：围栏圆心不能由语言模型决定。"""
+    params = {"classId": 1, "anchorLat": 1.0, "anchorLng": 2.0,
+              "anchorAccuracyM": 5, "anchorCoordSystem": "GCJ02"}
+    out = apply_location("create_session", params, {"lat": 30.1, "lng": 120.2})
+    assert out["anchorLat"] == 30.1 and out["anchorLng"] == 120.2
+    # 本次定位没有精度，模型编的 5 米不能留下
+    assert "anchorAccuracyM" not in out
+    assert out["anchorCoordSystem"] == "WGS84"
+    assert params["anchorLat"] == 1.0, "入参必须不被就地修改"
+
+
+def test_location_missing_keeps_tool_call_without_anchor():
+    """没有定位时不注入、也不关闭校验：留给 Java 以 FA-3010 明确拒绝。"""
+    out = apply_location("create_session", {"classId": 1}, None)
+    assert "anchorLat" not in out and "locationRequired" not in out
+
+
+def test_location_fill_only_keeps_preview_anchor():
+    """确认路径：预览时定稿的锚点不能被覆盖，否则 paramsHash 变了确认必失败。"""
+    pending = {"classId": 1, "anchorLat": 39.9, "anchorLng": 116.4}
+    out = apply_location("create_session", pending,
+                         {"lat": 31.2, "lng": 121.5}, fill_only=True)
+    assert out["anchorLat"] == 39.9 and out["anchorLng"] == 116.4
+    # 确认时定位已过期（location=None）：仍必须保留预览时的锚点
+    assert apply_location("create_session", pending, None, fill_only=True)["anchorLat"] == 39.9
+
+
+def test_location_ignores_other_tools():
+    out = apply_location("list_sessions", {"anchorLat": 1}, {"lat": 39.9, "lng": 116.4})
+    assert out == {"anchorLat": 1}
 
 
 def test_identity_text_per_role():

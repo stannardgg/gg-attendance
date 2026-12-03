@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import logging
 
-from app.graph.common import apply_owner_teacher
+from app.graph.common import apply_location, apply_owner_teacher
 from app.graph.state import AgentState
 from app.tools.catalog import ToolError
+from app.tools.geo_mcp import invoke as geo_invoke, is_geo_tool
 from app.tools.registry import ToolClient
 
 log = logging.getLogger(__name__)
@@ -27,13 +28,36 @@ def tool_node(state: AgentState) -> dict:
     params = step.get("params") or {}
     # 教师身份下建/改班级、课程，负责人强制为本人——确定性规则，不靠模型自觉
     params = apply_owner_teacher(tool, params, state.get("user"))
+    # CR-030：签到锚点只认浏览器上报的定位；模型填的坐标先被清掉再注入
+    params = apply_location(tool, params, state.get("location"))
     tool_call_id = step.get("id")
 
-    client = ToolClient(state["token"], int(state["user"]["accountId"]))
     results = list(state.get("tool_results") or [])
     citations = list(state.get("citations") or [])
     attachments = list(state.get("attachments") or [])
 
+    # CR-030：定位 MCP 工具直连 sidecar，不经 Java。
+    # 只读、无学生数据，失败也只影响「地址/距离」这类补充信息，
+    # 不写 action_log，因此直接返回结果即可。
+    if is_geo_tool(tool):
+        try:
+            data = geo_invoke(tool, params)
+        except ToolError as exc:
+            log.warning("geo-tool-failed tool=%s code=%s", tool, exc.code)
+            results.append({"tool": tool, "params": params, "error": exc.code, "message": exc.message})
+            return {
+                "plan": [],
+                "tool_results": results,
+                "pending": None,
+                "error": exc.code,
+                "answer": _error_text(exc.code, exc.message, tool),
+            }
+        results.append({"tool": tool, "params": params, "result": data})
+        citations.append({"tool": tool, "params": params, "count": _count(data)})
+        return {"plan": plan, "tool_results": results, "citations": citations,
+                "attachments": attachments}
+
+    client = ToolClient(state["token"], int(state["user"]["accountId"]))
     try:
         data = client.invoke(tool, params, tool_call_id=tool_call_id,
                              conversation_id=state.get("conversation_id"))
@@ -137,4 +161,9 @@ def _error_text(code: str, message: str, tool: str) -> str:
         return "后端服务暂时不可用，请稍后重试。"
     if code == "FA-2001":
         return f"参数不对：{message}。请补充必要的信息后重试。"
+    if code == "FA-3010":
+        return ("没有获取到你的定位，无法发起需要位置校验的签到。"
+                "请回管理端允许定位后重新打开助手，或改用「发起签到」页面手动定位。")
+    if code == "FA-3012":
+        return "定位精度不足，请移动到信号较好的位置后重试。"
     return f"这次查询失败了（{code}）：{message}"

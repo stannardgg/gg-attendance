@@ -23,6 +23,8 @@ def render_sidebar(
     current_conv: str | None = None,
     on_open_history: Callable[[str], None] | None = None,
     on_delete_history: Callable[[str], None] | None = None,
+    location: dict[str, Any] | None = None,
+    location_age_sec: int | None = None,
 ) -> None:
     with st.sidebar:
         st.markdown("### 身份")
@@ -36,6 +38,22 @@ def render_sidebar(
             st.write("管理员：全部班级与课程")
         else:
             st.write(f"班级 {len(scope_classes)} 个 / 课程 {len(scope_courses)} 个")
+
+        # ---- 定位（CR-030）----
+        # 发起签到要在会话上落一个圆心；这里必须让老师看得见「有没有圆心」，
+        # 否则他会在发起后才从学生那里知道全班都签不上。
+        st.markdown("### 定位")
+        if location:
+            acc = location.get("accuracyM")
+            detail = f"精度约 {acc} 米" if acc else "精度未知"
+            st.caption(f"已获取 · {detail} · {_age_text(location_age_sec or 0)}采集")
+            st.caption("由助手发起签到时，以此处为圆心校验学生位置。")
+        elif location_age_sec is not None:
+            st.caption(f"已过期（{_age_text(location_age_sec)}采集）。"
+                       "请在管理端重新打开助手，刷新定位。")
+        else:
+            st.caption("未获取。由助手发起签到会被拒绝；"
+                       "请回管理端允许定位后重连，或改用「发起签到」页手动定位。")
 
         # ---- 历史会话 ----
         st.divider()
@@ -81,6 +99,14 @@ def render_sidebar(
         if st.button("开始新会话", use_container_width=True):
             on_reset()
             st.rerun()
+
+
+def _age_text(seconds: int) -> str:
+    if seconds < 60:
+        return "刚刚"
+    if seconds < 3600:
+        return f"{seconds // 60} 分钟前"
+    return f"{seconds // 3600} 小时前"
 
 
 def _relative_time(ts: int | float | None) -> str:

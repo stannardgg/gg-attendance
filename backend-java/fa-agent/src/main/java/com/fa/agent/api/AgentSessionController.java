@@ -1,6 +1,6 @@
 package com.fa.agent.api;
 
-import com.fa.agent.api.dto.AgentDtos;
+import com.fa.agent.api.dto.AgentSsoDtos;
 import com.fa.agent.app.AgentSsoService;
 import com.fa.common.api.Result;
 import com.fa.common.security.SecurityUtils;
@@ -27,10 +27,13 @@ public class AgentSessionController {
     }
 
     @PostMapping("/session")
-    public Result<AgentSsoService.CodeData> session(HttpServletRequest request) {
+    public Result<AgentSsoService.CodeData> session(
+            @RequestBody(required = false) AgentSsoDtos.SessionReq req,
+            HttpServletRequest request) {
         var user = SecurityUtils.current();
         String token = bearer(request);
-        return Result.ok(sso.issue(token, user.accountId(), user.role()));
+        return Result.ok(sso.issue(token, user.accountId(), user.role(),
+                req == null ? null : req.location()));
     }
 
     private static String bearer(HttpServletRequest request) {
