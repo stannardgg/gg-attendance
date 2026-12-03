@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -88,12 +89,14 @@ public class FaceEnrollService {
     private final ObjectMapper json;
     private final VectorCrypto vectorCrypto;
     private final FaceDuplicateChecker duplicateChecker;
+    private final ApplicationEventPublisher events;
 
     public FaceEnrollService(FaceProfileMapper profileMapper, FaceVectorMapper vectorMapper,
                              FaceConsentRecordMapper consentMapper, StudentMapper studentMapper,
                              StringRedisTemplate redis,
                              JdbcTemplate jdbc, AuditWriter audit, ObjectMapper json,
-                             VectorCrypto vectorCrypto, FaceDuplicateChecker duplicateChecker) {
+                             VectorCrypto vectorCrypto, FaceDuplicateChecker duplicateChecker,
+                             ApplicationEventPublisher events) {
         this.profileMapper = profileMapper;
         this.vectorMapper = vectorMapper;
         this.consentMapper = consentMapper;
@@ -104,6 +107,7 @@ public class FaceEnrollService {
         this.json = json;
         this.vectorCrypto = vectorCrypto;
         this.duplicateChecker = duplicateChecker;
+        this.events = events;
     }
 
     /** 本人档案状态 + 当前同意态（CR-028）；从未采集返回 NONE（不建行，读接口不该有写副作用）。 */
@@ -203,6 +207,7 @@ public class FaceEnrollService {
         }
         audit.write("FACE_DATA_DELETE", "STUDENT", studentId,
                 "学生本人删除人脸数据并撤回同意（删除向量 " + (vectorCount == null ? 0 : vectorCount) + " 条）");
+        events.publishEvent(AdminChangeEvent.faceChanged(studentId));
         log.info("face data deleted by owner studentId={} vectors={}", studentId, vectorCount);
         return status(studentId);
     }
@@ -286,6 +291,8 @@ public class FaceEnrollService {
         }
 
         audit.write("FACE_ENROLL", "STUDENT", studentId, "提交人脸采集 " + vectors.size() + " 张");
+        // 管理端审核列表要看到新的 PENDING_REVIEW；consent 只写同意记录不改档案状态，不发事件
+        events.publishEvent(AdminChangeEvent.faceChanged(studentId));
         log.info("face enroll studentId={} samples={}", studentId, vectors.size());
         return toResp(target, loadConsent(student.getAccountId()));
     }

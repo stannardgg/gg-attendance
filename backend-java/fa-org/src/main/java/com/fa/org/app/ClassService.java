@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -31,12 +32,10 @@ import org.springframework.transaction.annotation.Transactional;
  *
  * <p>三条硬规则来自项目文档 §5.3.1：
  * ① code 创建后不可改（学生已用它激活）；
- * ② 班内仍有 ACTIVE 学生时不许删除，返回 FA-2005 且带 studentCount；
+ * ② 班内仍有 ACTIVE 学生时不许删除
  * ③ 已被签到会话引用则只归档，不物理删除（历史考勤要能查）。
  *
  * <p>★ 空权限集合等于「什么都看不到」，不是「什么都看得到」。
- * 这是本类里最容易写错的一行——`if (allowed != null && !allowed.isEmpty())` 少了第二个条件
- * 就会变成越权。测试里专门有一个用例盯这个。
  */
 @Service
 public class ClassService {
@@ -46,14 +45,17 @@ public class ClassService {
     private final JdbcTemplate jdbc;
     private final NameLookup nameLookup;
     private final AuditWriter audit;
+    private final ApplicationEventPublisher events;
 
     public ClassService(ClassGroupMapper classMapper, StudentMapper studentMapper,
-                        JdbcTemplate jdbc, NameLookup nameLookup, AuditWriter audit) {
+                        JdbcTemplate jdbc, NameLookup nameLookup, AuditWriter audit,
+                        ApplicationEventPublisher events) {
         this.classMapper = classMapper;
         this.studentMapper = studentMapper;
         this.jdbc = jdbc;
         this.nameLookup = nameLookup;
         this.audit = audit;
+        this.events = events;
     }
 
     @DataScope
@@ -120,8 +122,9 @@ public class ClassService {
         entity.setRemark(req.remark());
         entity.setStatus("ACTIVE");
         classMapper.insert(entity);
-
+            
         audit.write("CLASS_CREATE", "CLASS", entity.getId(), "创建班级 " + entity.getName());
+        events.publishEvent(AdminChangeEvent.classChanged(entity.getId()));
         return toRespList(List.of(entity)).get(0);
     }
 
@@ -157,6 +160,7 @@ public class ClassService {
         }
         classMapper.updateById(entity);
         audit.write("CLASS_UPDATE", "CLASS", id, "编辑班级 " + entity.getName());
+        events.publishEvent(AdminChangeEvent.classChanged(id));
         return toRespList(List.of(entity)).get(0);
     }
 
@@ -185,11 +189,13 @@ public class ClassService {
             entity.setStatus("ARCHIVED");
             classMapper.updateById(entity);
             audit.write("CLASS_ARCHIVE", "CLASS", id, "因被 " + sessions + " 场会话引用而归档");
+            events.publishEvent(AdminChangeEvent.classChanged(id));
             return new ClassDtos.DeleteResult(id, true);
         }
 
         classMapper.deleteById(id);
         audit.write("CLASS_DELETE", "CLASS", id, "删除班级 " + entity.getName());
+        events.publishEvent(AdminChangeEvent.classChanged(id));
         return new ClassDtos.DeleteResult(id, false);
     }
 
