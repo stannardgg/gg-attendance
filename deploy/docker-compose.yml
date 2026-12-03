@@ -203,6 +203,54 @@ services:
       - ${MODELS_DIR:-../face-service-python/models}:/app/models:ro
     logging: *default-logging
 
+  # ---------------------------------------------------------------- Geo MCP（CR-030）
+  # 开源、免费、无需 API Key：osm-mcp（MIT，Nominatim/OSRM/Overpass 公共实例）。
+  # 只挂在内部网络，不对宿主暴露端口；唯一调用方是 agent（geo_* 工具白名单）。
+  #
+  # 为什么不放在 Java 的签到主链路：围栏判定用本地 Haversine（零网络依赖），
+  # 逆地理编码只是「把坐标说成人话」，第三方限流或断网不能影响签到。
+  #
+  # OSM_ALLOW_TOOLS 只留三个只读工具：osm-mcp 全量有 11 个（含路径规划、
+  # POI 搜索、等时线），对本系统都是噪声，模型在 11 个里挑错的概率明显更高。
+  # OSM_USER_AGENT 是 Nominatim 使用政策的硬要求，必须能识别出调用方。
+  #
+  # 注：supergateway 把 stdio 的 MCP server 转成 Streamable HTTP（/mcp）。
+  # 公共 Nominatim 限 1 req/s；校内规模（每场几十次逆编码）足够，
+  # 全校级地址预计算应自建 Nominatim，不要打公共实例。
+  geo-mcp:
+    image: node:24-alpine
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      NPM_CONFIG_UPDATE_NOTIFIER: "false"
+      OSM_ALLOW_TOOLS: geocode,reverse_geocode,straight_line_distance
+      OSM_USER_AGENT: gg-attendance/1.0 (+https://github.com/gg-attendance)
+      OSM_CACHE_TTL: ${OSM_CACHE_TTL:-3600}
+    command:
+      - sh
+      - -c
+      - >-
+        npx -y supergateway
+        --stdio "npx -y osm-mcp@0.3.2"
+        --outputTransport streamableHttp
+        --port 8811
+    expose:
+      - "8811"
+    healthcheck:
+      # 只探端口：Streamable HTTP 需要 POST + initialize，GET /mcp 必然 405，
+      # 用 HTTP 状态做探活会把健康容器判成不健康。
+      test:
+        - CMD-SHELL
+        - >-
+          node -e "const s=require('net').connect(8811,'127.0.0.1');
+          s.on('connect',()=>{s.end();process.exit(0)});
+          s.on('error',()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    logging: *default-logging
+
   # ---------------------------------------------------------------- Agent
   agent:
     build:
@@ -225,6 +273,10 @@ services:
       LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-2048}
       LLM_TIMEOUT_SEC: ${LLM_TIMEOUT_SEC:-60}
       AGENT_LEVEL_L3: ${AGENT_LEVEL_L3:-false}
+      # CR-030：留空即关闭 geo_* 工具；配置后大模型可调用定位 MCP
+      GEO_MCP_URL: ${GEO_MCP_URL:-http://geo-mcp:8811/mcp}
+      # 教师定位有效期（秒）：过期后助手发起签到会被拒绝，需回管理端刷新
+      GEO_MAX_AGE_SEC: ${GEO_MAX_AGE_SEC:-1800}
       CONFIRM_TTL_SEC: ${CONFIRM_TTL_SEC:-60}
       UNDO_WINDOW_SEC: ${UNDO_WINDOW_SEC:-1800}
     # 必须用 python -m streamlit：streamlit 控制台入口只会把脚本所在目录
@@ -248,6 +300,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      geo-mcp:
+        condition: service_started
     healthcheck:
       # 镜像里没有 curl，用 python 探活。baseUrlPath=/agent 时健康端点就在
       # /agent/_stcore/health；不带前缀的 /_stcore/health 会 404，
