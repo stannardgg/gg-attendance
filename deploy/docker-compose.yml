@@ -123,6 +123,7 @@ services:
       AGENT_PUBLIC_URL: ${AGENT_PUBLIC_URL:-https://localhost/agent}
       # 人脸向量字段级加密密钥（CR-012）；留空 = 明文落库，生产必须配置
       FA_VECTOR_AES_KEY: ${FA_VECTOR_AES_KEY:-}
+      STRICT_PROD_SECRETS: ${STRICT_PROD_SECRETS:-false}
       CONFIRM_TTL_SEC: ${CONFIRM_TTL_SEC:-60}
       UNDO_WINDOW_SEC: ${UNDO_WINDOW_SEC:-1800}
       # 二维码已随 CR-013 取消，SESSION_QR_SECRET / app.mobile.public-url 不再注入
@@ -185,6 +186,8 @@ services:
       FA_MOUTH_HOLD_FRAMES: ${MOUTH_HOLD_FRAMES:-2}
       FA_SYNC_ENABLED: "1"
       FA_SYNC_INTERVAL: ${VECTOR_SYNC_INTERVAL:-60}
+      FA_ORT_PROVIDERS: ${ORT_PROVIDERS:-CUDAExecutionProvider,CPUExecutionProvider}
+      FA_ORT_INTRA_THREADS: ${ORT_INTRA_THREADS:-0}
       # CR-025 误报取证：基线判据命中时把原始帧落盘（默认空 = 关）。
       FA_DISGUISE_DUMP_DIR: ${FA_DISGUISE_DUMP_DIR:-}
     depends_on:
@@ -218,7 +221,12 @@ services:
   # 公共 Nominatim 限 1 req/s；校内规模（每场几十次逆编码）足够，
   # 全校级地址预计算应自建 Nominatim，不要打公共实例。
   geo-mcp:
-    image: node:24-alpine
+    build:
+      context: ..
+      dockerfile: deploy/docker/geo-mcp.Dockerfile
+      args:
+        REGISTRY: ${DOCKER_REGISTRY:-docker.io}
+    image: fa/geo-mcp:1.0.0
     restart: unless-stopped
     environment:
       TZ: ${TZ:-Asia/Shanghai}
@@ -226,14 +234,6 @@ services:
       OSM_ALLOW_TOOLS: geocode,reverse_geocode,straight_line_distance
       OSM_USER_AGENT: gg-attendance/1.0 (+https://github.com/gg-attendance)
       OSM_CACHE_TTL: ${OSM_CACHE_TTL:-3600}
-    command:
-      - sh
-      - -c
-      - >-
-        npx -y supergateway
-        --stdio "npx -y osm-mcp@0.3.2"
-        --outputTransport streamableHttp
-        --port 8811
     expose:
       - "8811"
     healthcheck:
