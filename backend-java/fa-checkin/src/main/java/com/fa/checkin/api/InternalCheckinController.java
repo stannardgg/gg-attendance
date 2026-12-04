@@ -6,6 +6,7 @@ import com.fa.checkin.app.CheckinService;
 import com.fa.checkin.app.LiveBroadcaster;
 import com.fa.common.api.Result;
 import jakarta.validation.Valid;
+import java.util.List;
 import java.util.Map;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -37,6 +38,11 @@ public class InternalCheckinController {
     public CheckinDtos.ContextResp context(@PathVariable long id,
                                            @RequestParam long studentId) {
         return checkinService.context(id, studentId);
+    }
+
+    @GetMapping("/internal/sessions/{id}/expected-ids")
+    public Result<List<Long>> expectedStudentIds(@PathVariable long id) {
+        return Result.ok(checkinService.expectedStudentIds(id));
     }
 
     /**

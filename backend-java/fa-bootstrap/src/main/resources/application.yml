@@ -47,6 +47,9 @@ mybatis-plus:
     banner: false
 
 app:
+  env: ${APP_ENV:dev}
+  security:
+    strict-prod-secrets: ${STRICT_PROD_SECRETS:false}
   jwt:
     # 至少 32 字节；生产必须通过环境变量注入，默认值只用于本地开发
     secret: ${JWT_SECRET:local-dev-only-secret-please-change-0123456789}
@@ -71,7 +74,7 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,metrics,prometheus
   endpoint:
     health:
       show-details: never

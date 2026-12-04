@@ -11,12 +11,16 @@ import com.fa.checkin.infra.SessionMapper;
 import com.fa.common.error.BizException;
 import com.fa.common.error.ErrorCode;
 import com.fa.infra.audit.AuditWriter;
+import com.fa.infra.config.SysConfigReader;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -43,17 +47,36 @@ public class CheckinService {
     private final AppealMapper appealMapper;
     private final JdbcTemplate jdbc;
     private final AuditWriter audit;
+    private final SysConfigReader sysConfig;
+    private final ObjectProvider<MeterRegistry> meterRegistry;
 
-    /** 与 sys_config PASS_THRESHOLD 默认值一致；B4 暂用常量，接配置中心后热更新。 */
-    private static final BigDecimal PASS_THRESHOLD = new BigDecimal("0.45");
+    /**
+     * PASS_THRESHOLD 的<b>兜底</b>值（与 V3 种子一致）。实际以 sys_config 为准：
+     * 标定脚本改库后 15 秒内生效，且与 Python 侧经向量快照下发的阈值同源（CR-031）。
+     */
+    static final BigDecimal DEFAULT_PASS_THRESHOLD = new BigDecimal("0.45");
 
     public CheckinService(SessionMapper sessionMapper, AttendanceMapper attendanceMapper,
-                          AppealMapper appealMapper, JdbcTemplate jdbc, AuditWriter audit) {
+                          AppealMapper appealMapper, JdbcTemplate jdbc, AuditWriter audit,
+                          SysConfigReader sysConfig) {
+        this(sessionMapper, attendanceMapper, appealMapper, jdbc, audit, sysConfig, null);
+    }
+
+    @Autowired
+    public CheckinService(SessionMapper sessionMapper, AttendanceMapper attendanceMapper,
+                          AppealMapper appealMapper, JdbcTemplate jdbc, AuditWriter audit,
+                          SysConfigReader sysConfig, ObjectProvider<MeterRegistry> meterRegistry) {
         this.sessionMapper = sessionMapper;
         this.attendanceMapper = attendanceMapper;
         this.appealMapper = appealMapper;
         this.jdbc = jdbc;
         this.audit = audit;
+        this.sysConfig = sysConfig;
+        this.meterRegistry = meterRegistry;
+    }
+
+    BigDecimal passThreshold() {
+        return sysConfig.decimal("PASS_THRESHOLD", DEFAULT_PASS_THRESHOLD);
     }
 
     public CheckinDtos.ContextResp context(long sessionId, long studentId) {
@@ -78,6 +101,20 @@ public class CheckinService {
                 studentStatus,
                 faceActive != null && faceActive > 0,
                 Boolean.TRUE.equals(s.getAllowAppeal()));
+    }
+
+    /**
+     * 会话应到学生 ID 快照（CR-031）。session_expected 在开签时冻结，生命周期内只读，
+     * 供 Python 1:N 检索收敛到本场应到子集（降计算量 + 降低全校规模下的同貌 margin 误拒）。
+     */
+    public List<Long> expectedStudentIds(long sessionId) {
+        CheckinSession s = sessionMapper.selectById(sessionId);
+        if (s == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "会话不存在");
+        }
+        return jdbc.queryForList(
+                "SELECT student_id FROM session_expected WHERE session_id = ? ORDER BY student_id",
+                Long.class, sessionId);
     }
 
     @Transactional
@@ -105,7 +142,8 @@ public class CheckinService {
         }
 
         // 防御性复核：识别不够确定时不允许落库（0.38~0.45 区间按决策 A 直接失败）
-        if (req.similarity() == null || req.similarity().compareTo(PASS_THRESHOLD) < 0) {
+        if (req.similarity() == null || req.similarity().compareTo(passThreshold()) < 0) {
+            recordCommitMetric("REJECTED_THRESHOLD");
             throw new BizException(ErrorCode.FACE_MISMATCH,
                     "识别不够确定，请重试；多次失败可发起申诉");
         }
@@ -132,9 +170,11 @@ public class CheckinService {
             attendanceMapper.insert(a);
         } catch (DuplicateKeyException e) {
             // 幂等键冲突 = 同一会话同一学生已有记录：这是并发重复提交，不是系统故障
+            recordCommitMetric("ALREADY");
             throw new BizException(ErrorCode.ALREADY_CHECKED_IN, "你已完成签到");
         }
 
+        recordCommitMetric(status);
         audit.write("CHECKIN_COMMIT", "ATTENDANCE", a.getId(),
                 "签到成功 " + status + " sim=" + req.similarity());
         String studentName = jdbc.query(
@@ -268,5 +308,12 @@ public class CheckinService {
                 },
                 args.toArray());
         return new CheckinDtos.HistoryPage(items, total == null ? 0 : total, p, sz);
+    }
+
+    private void recordCommitMetric(String status) {
+        MeterRegistry registry = meterRegistry == null ? null : meterRegistry.getIfAvailable();
+        if (registry != null) {
+            registry.counter("fa.checkin.commit.total", "status", status).increment();
+        }
     }
 }

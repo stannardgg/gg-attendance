@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
 import json
 import logging
@@ -23,7 +24,7 @@ import os
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, Header, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from app import engine
@@ -34,6 +35,7 @@ from app.config import settings
 from app.engine import ModelUnavailable
 from app.engine.landmark import cosine_similarity
 from app.index.vectors import index
+from app.metrics import metrics
 
 logger = logging.getLogger("face-service")
 # uvicorn 只配置自己的 logger，这个业务 logger 没人配 handler 时
@@ -48,6 +50,8 @@ if not logger.handlers:
 app = FastAPI(title="人脸签到 · 人脸服务", version="0.1.0")
 _store = None
 _service: ChallengeService | None = None
+_sync = None
+_load_ms = 0
 # 采集样本的向量暂存（enroll/sample → Java 落库）。见 CR-009：
 # 契约 FaceEnrollReq 只传 sampleKeys，不含向量；Java 没有模型，算不出 embedding，
 # 所以由 face 把「sampleKey → 向量」写进 Redis，Java 提交时按 key 取走并落 face_vector。
@@ -71,11 +75,14 @@ def _resp(request: Request, code: str, message: str, data=None, status=200):
 
 @app.on_event("startup")
 def _startup():
-    global _store, _service, _enroll_redis
+    global _store, _service, _enroll_redis, _sync, _load_ms
+    import time as _time
+    t0 = _time.perf_counter()
     try:
         engine.load_all()
     except ModelUnavailable as exc:
         logger.error("模型不可用：%s", exc)
+    _load_ms = int((_time.perf_counter() - t0) * 1000)
     import redis as redis_lib
     client = redis_lib.Redis(
         host=settings.redis.host, port=settings.redis.port,
@@ -99,8 +106,8 @@ def _startup():
     # FA_SYNC_ENABLED=0 可关闭（如本机没有 Java 在跑时做算法实验）。
     if os.getenv("FA_SYNC_ENABLED", "1") != "0":
         from app.index.sync import VectorSync
-        sync = VectorSync(index(), settings.java.base_url, settings.java.internal_token)
-        sync.start_background(interval=float(os.getenv("FA_SYNC_INTERVAL", "60")))
+        _sync = VectorSync(index(), settings.java.base_url, settings.java.internal_token)
+        _sync.start_background(interval=float(os.getenv("FA_SYNC_INTERVAL", "60")))
         logger.info("向量同步已启动（Java=%s，间隔 %ss）",
                     settings.java.base_url, os.getenv("FA_SYNC_INTERVAL", "60"))
 
@@ -153,15 +160,23 @@ async def _bad_input(request: Request, exc: ValueError):
 def health(request: Request):
     try:
         optional = engine.optional_status()
+        rt = engine.runtime_info()
         up = engine.detector() is not None and engine.embedder() is not None
+        last_refresh = None
+        if _sync is not None and _sync.last_refresh_at is not None:
+            last_refresh = datetime.datetime.fromtimestamp(
+                _sync.last_refresh_at, tz=datetime.timezone.utc
+            ).isoformat()
         data = {
             "status": "UP" if up else "DEGRADED",
             "modelName": "buffalo_l + minifasnet_v2",
             "modelVersion": "det_10g/w600k_r50/2d106det",
             "vectorCount": index().size(),
-            "studentCount": index().size(),
-            "loadMs": 0,
-            "lastRefreshAt": None,
+            "studentCount": index().student_count(),
+            "loadMs": _load_ms,
+            "lastRefreshAt": last_refresh,
+            "providers": rt["providers"],
+            "intraThreads": rt["intraThreads"],
             "models": {
                 "detection": engine.detector() is not None,
                 "recognition": engine.embedder() is not None,
@@ -173,6 +188,19 @@ def health(request: Request):
         return _resp(request, "FA-0000", "ok", data)
     except ModelUnavailable as exc:
         return _resp(request, "FA-9002", str(exc), {"status": "DEGRADED"}, 200)
+
+
+@app.get("/internal/metrics")
+def prometheus_metrics():
+    """Prometheus 指标（仅内部网络可抓，不经 nginx /face-api/ 暴露）。"""
+    gauges = {
+        "fa_face_vector_count": float(index().size()),
+        "fa_face_student_count": float(index().student_count()),
+    }
+    return PlainTextResponse(
+        metrics.render(gauges),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 
 
 # ---------------- challenge ----------------

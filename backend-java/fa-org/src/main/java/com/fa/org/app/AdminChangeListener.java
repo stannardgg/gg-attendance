@@ -1,5 +1,7 @@
 package com.fa.org.app;
 
+import com.fa.infra.config.RedisTopicListener;
+import org.springframework.context.annotation.Bean;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
@@ -28,5 +30,10 @@ public class AdminChangeListener {
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void on(AdminChangeEvent event) {
         broadcaster.broadcast(event);
+    }
+
+    @Bean
+    public RedisTopicListener adminChangeRedisListener() {
+        return new RedisTopicListener(AdminChangeBroadcaster.CHANNEL, broadcaster::deliverLocal);
     }
 }
