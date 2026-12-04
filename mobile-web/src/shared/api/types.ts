@@ -74,6 +74,12 @@ export interface MobileAttendance {
   canAppeal: boolean
   appealId?: number | null
   appealStatus?: AppealStatus
+  /**
+   * 以下两项为前端预留的可选字段：契约目前不返回申诉理由与教师批复，
+   * 后端补齐后（MobileAttendance 增加 appealReason / appealReply）页面自动展示，无需再改前端。
+   */
+  appealReason?: string | null
+  appealReply?: string | null
 }
 
 export interface PageResult<T> {

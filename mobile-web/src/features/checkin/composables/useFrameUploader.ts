@@ -33,7 +33,12 @@ export const FRAME_INTERVAL = 250
 export const MAX_QUEUE = 4
 
 interface Options {
-  ticket: string
+  /**
+   * 取票据。**必须是函数**：采集页刷新后内存态是空的，票据要等 onMounted
+   * 的 restoreJoin() 才从会话存储恢复。按值传字符串会拿到刷新瞬间的空串，
+   * start 一律 401「票据格式错误」（线上已复现）。
+   */
+  ticket: () => string
   /** 取当前设备指纹。写成函数是因为开流之前 deviceId 还是空的 */
   deviceHash: () => string
   capture: () => SmallFrame | null
@@ -55,6 +60,11 @@ export function useFrameUploader(opts: Options) {
   const blockedGate = ref<string | null>(null)
   /** 服务端判定失败次数已达上限（CR-023）：FA-3005 或 finish.retryLeft=0 */
   const retryBlocked = ref(false)
+  /**
+   * 票据本身不可用（FA-1002：空票/过期/签名不符）。这不是判定失败，
+   * 调用方应当重新换票，而不是把它算作一次刷脸失败。
+   */
+  const ticketExpired = ref(false)
   const challenge = shallowRef<ChallengeStartData | null>(null)
   const finish = shallowRef<FinishData | null>(null)
   const paused = ref(false)
@@ -63,6 +73,8 @@ export function useFrameUploader(opts: Options) {
   let timer: number | undefined
   let windowTimer: number | undefined
   let uploading = false
+  /** 连续瞬时网络抖动丢帧计数：允许教室 Wi-Fi 偶发单帧重试/跳过，连续失败过多才判断网 */
+  let transientDrops = 0
   let queue: { seq: number; blob: Promise<Blob | null> }[] = []
 
   function reset() {
@@ -78,10 +90,12 @@ export function useFrameUploader(opts: Options) {
     errorText.value = ''
     blockedGate.value = null
     retryBlocked.value = false
+    ticketExpired.value = false
     challenge.value = null
     finish.value = null
     paused.value = false
     seq = 0
+    transientDrops = 0
     queue = []
     uploading = false
     clearTimers()
@@ -113,7 +127,7 @@ export function useFrameUploader(opts: Options) {
       deviceHash: opts.deviceHash()
     }
     try {
-      const data = await faceRequest<ChallengeStartData>('/face-api/challenge/start', opts.ticket, {
+      const data = await faceRequest<ChallengeStartData>('/face-api/challenge/start', opts.ticket(), {
         method: 'POST',
         body
       })
@@ -163,6 +177,25 @@ export function useFrameUploader(opts: Options) {
     void drain()
   }
 
+  /** 判别是否属于教室 Wi-Fi 瞬时丢包/网关抖动（非业务门禁/票据拦截） */
+  function isTransient(err: unknown): boolean {
+    if (!(err instanceof ApiError)) return true
+    if (err.code === 'NETWORK') return true
+    // 5xx 且非已知业务错误码才视为瞬时故障；FA-1002 / FA-30xx / FA-40xx 均属明确业务终态
+    return err.status >= 500 && !err.code.startsWith('FA-10') && !err.code.startsWith('FA-30') && !err.code.startsWith('FA-40')
+  }
+
+  function sendOneFrame(blob: Blob, itemSeq: number): Promise<FrameData> {
+    const form = new FormData()
+    form.append('frame', blob, `f${itemSeq}.jpg`)
+    form.append('seq', String(itemSeq))
+    return faceRequest<FrameData>(
+      `/face-api/challenge/${challenge.value?.challengeId}/frame`,
+      opts.ticket(),
+      { method: 'POST', body: form }
+    )
+  }
+
   async function drain() {
     if (uploading) return
     uploading = true
@@ -172,18 +205,28 @@ export function useFrameUploader(opts: Options) {
         if (!item) break
         const blob = await item.blob
         if (!blob) continue
-        const form = new FormData()
-        form.append('frame', blob, `f${item.seq}.jpg`)
-        form.append('seq', String(item.seq))
         try {
-          const data = await faceRequest<FrameData>(
-            `/face-api/challenge/${challenge.value?.challengeId}/frame`,
-            opts.ticket,
-            { method: 'POST', body: form }
-          )
+          let data: FrameData
+          try {
+            data = await sendOneFrame(blob, item.seq)
+          } catch (firstErr) {
+            // 单帧瞬时抖动：短暂停顿后原地重传一次（服务端对重复 seq 幂等丢弃、对缺口自动对齐）
+            if (!isTransient(firstErr) || (state.value !== 'CAPTURING' && state.value !== 'SUBMITTING')) {
+              throw firstErr
+            }
+            await new Promise((r) => setTimeout(r, 120))
+            data = await sendOneFrame(blob, item.seq)
+          }
+          transientDrops = 0
           sentFrames.value += 1
           onFrame(data)
         } catch (err) {
+          // 重传仍遇瞬时网络抖动：允许跳过偶发坏帧（最多连续 2 帧），避免单次丢包直接整场判败并扣减重试次数
+          if (isTransient(err) && transientDrops < 2 && (state.value === 'CAPTURING' || state.value === 'SUBMITTING')) {
+            transientDrops += 1
+            droppedFrames.value += 1
+            continue
+          }
           fail(err)
           return
         }
@@ -238,7 +281,7 @@ export function useFrameUploader(opts: Options) {
     try {
       const data = await faceRequest<FinishData>(
         `/face-api/challenge/${challenge.value?.challengeId}/finish`,
-        opts.ticket,
+        opts.ticket(),
         { method: 'POST' }
       )
       finish.value = data
@@ -262,6 +305,13 @@ export function useFrameUploader(opts: Options) {
     queue = []
     state.value = 'ERROR'
     if (err instanceof ApiError) {
+      // 票据失效（空票/过期/签名不符）先归因：服务端 message 是实现细节
+      //（如「票据格式错误」），直接抛给学生既看不懂也没法自助处理。
+      if (err.code === 'FA-1002') {
+        ticketExpired.value = true
+        errorText.value = '签到票据已失效，正在重新进入…'
+        return
+      }
       blockedGate.value = err.gate
       errorText.value = err.message || ERROR_MESSAGES[err.code] || '签到失败'
       const data = err.data as { retryLeft?: number; hint?: string } | null
@@ -331,6 +381,7 @@ export function useFrameUploader(opts: Options) {
     errorText,
     blockedGate,
     retryBlocked,
+    ticketExpired,
     challenge,
     finish,
     paused,

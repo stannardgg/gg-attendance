@@ -35,6 +35,7 @@ from app.common.tickets import TicketError, parse
 from app.config import settings
 from app.engine import detector, embedder, landmarker, liveness
 from app.index.vectors import index
+from app.metrics import metrics
 
 logger = logging.getLogger("face-service")
 
@@ -279,6 +280,13 @@ class ChallengeService:
 
     # ---------------- frame ----------------
     def frame(self, challenge_id: str, frame_bgr: np.ndarray, seq: int) -> dict:
+        t0 = time.perf_counter()
+        try:
+            return self._frame_inner(challenge_id, frame_bgr, seq)
+        finally:
+            metrics.observe("fa_face_frame_duration_seconds", time.perf_counter() - t0)
+
+    def _frame_inner(self, challenge_id: str, frame_bgr: np.ndarray, seq: int) -> dict:
         st = self.store.get(challenge_id)
         if st is None:
             raise LookupError("挑战不存在或已过期")
@@ -407,12 +415,18 @@ class ChallengeService:
         # 隔帧 ArcFace（2026-11-22 恢复 hold=2 的第二个前置优化）：embedding
         # ~260ms/次，隔帧后单帧均值 ~300ms，服务端消化率 ~3fps，「保持约 1 秒」
         # 的动作能落 2~3 帧，hold=2 的时序可达性成立。身份门禁用首末帧、1:N
-        # 用末帧（或转头最正脸帧），都不要求逐帧特征；特征最多滞后一帧
-        # （~300ms），「中途换人」检测粒度 0.3s → 0.6s，相对 800ms 时代仍是提升。
-        # 转头动作例外：逐帧跑——frontal_emb 要在每帧上找「离基线偏航最近」的
-        # 特征，隔帧会漏掉最正脸那一帧，1:N 相似度直接受损。
+        # 用末帧（或转头最正脸帧），都不要求逐帧特征。
+        # CR-031 转头优化：yaw_proxy 只读检测器 5 点（0ms），先算偏航再决定奇数帧
+        # 要不要跑 ResNet-50——只有当本帧比历史最正脸更接近基线偏航时才补算一次，
+        # 侧头远离基线的奇数帧直接省掉 ~260ms 推理，frontal_emb 结果逐位不变。
+        turn_yaw: float | None = None
+        need_turn_frontal = False
+        if st.action in TURN_ACTIONS:
+            turn_yaw = yaw_proxy(face)
+            need_turn_frontal = abs(turn_yaw - st.baseline_yaw) < st.frontal_dev
+
         emb = None
-        if st.seq % 2 == 0 or st.action in TURN_ACTIONS:
+        if st.seq % 2 == 0 or need_turn_frontal:
             emb = embedder().embedding(frame_bgr, face.kps)
         if emb is not None:
             if not st.first_emb:
@@ -446,13 +460,11 @@ class ChallengeService:
             # gates.gate_action 用这两个序列把超界帧剔除。
             st.eye_yaws.append(yaw_proxy(face))
             st.eye_rolls.append(roll_proxy(face))
-        if st.action in TURN_ACTIONS:
-            yaw = yaw_proxy(face)
-            st.yaws.append(yaw)
+        if st.action in TURN_ACTIONS and turn_yaw is not None:
+            st.yaws.append(turn_yaw)
             # 记下"离基线偏航最近"的那一帧特征：末帧可能是侧脸，拿它做 1:N 会自伤。
-            # 转头逐帧跑 ArcFace（见上方隔帧说明），emb 恒非 None。
             if emb is not None:
-                dev = abs(yaw - st.baseline_yaw)
+                dev = abs(turn_yaw - st.baseline_yaw)
                 if dev < st.frontal_dev:
                     st.frontal_dev = dev
                     st.frontal_emb = emb.tolist()
@@ -503,10 +515,12 @@ class ChallengeService:
                 float(max(st.passive_peak)),
             )
 
-        sid, sim, top2 = index().search_top2(np.array(st.last_emb))
+        candidates = self._expected_ids(st.session_id)
+        sid, sim, top2 = index().search_top2(np.array(st.last_emb), candidate_ids=candidates)
         margin = settings.match.margin_threshold
         match_pass = (
             sid is not None
+            and sid == st.student_id
             and sim is not None
             and sim >= settings.match.pass_threshold
             and (top2 is None or (sim - top2) >= margin)
@@ -581,6 +595,10 @@ class ChallengeService:
             if attempt:
                 result["retryLeft"] = attempt.get("retryLeft")
 
+        metrics.inc("fa_face_finish_total", passed=str(bool(result["passed"])).lower())
+        if result["rejectGate"]:
+            metrics.inc("fa_face_gate_rejects_total", gate=str(result["rejectGate"]))
+
         # 判定明细必须落日志：finish 是 200 + 业务结果，网关只看到 200，
         # 不记这一行的话「签到失败」在现场完全无法归因（只能靠帧耗时反推）。
         logger.info(
@@ -597,6 +615,14 @@ class ChallengeService:
         return result
 
     # ---------------- helpers ----------------
+    def _expected_ids(self, session_id: int):
+        """查会话应到学生子集（CR-031）。Java 不可达或无数据时返回 None，退回全库检索。"""
+        from app import java_client
+        try:
+            return java_client.session_expected_ids(session_id)
+        except Exception:                                       # noqa: BLE001
+            return None
+
     def _ensure_not_blocked(self, session_id: int, student_id: int) -> None:
         """失败次数达到上限就拒绝开新挑战（CR-023）。
 

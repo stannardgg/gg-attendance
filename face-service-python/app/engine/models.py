@@ -86,13 +86,44 @@ class ModelRegistry:
         self._rec = None
         self._lmd = None
         self._live = None
+        self.active_providers: list[str] = self._resolve_providers()
+        self.intra_threads: int = self._resolve_intra_threads()
+
+    def _resolve_providers(self) -> list[str]:
+        avail = set(ort.get_available_providers())
+        chosen = [p for p in self.cfg.ort_providers if p in avail]
+        if "CPUExecutionProvider" not in chosen and "CPUExecutionProvider" in avail:
+            chosen.append("CPUExecutionProvider")
+        return chosen or ["CPUExecutionProvider"]
+
+    def _resolve_intra_threads(self) -> int:
+        if self.cfg.ort_intra_threads > 0:
+            return self.cfg.ort_intra_threads
+        cores = os.cpu_count() or 2
+        try:
+            workers = max(1, int(os.environ.get("FACE_WORKERS", "1")))
+        except ValueError:
+            workers = 1
+        return max(1, min(4, cores // workers))
+
+    def _session_options(self) -> ort.SessionOptions:
+        opts = ort.SessionOptions()
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.intra_op_num_threads = self.intra_threads
+        opts.inter_op_num_threads = max(1, self.cfg.ort_inter_threads)
+        return opts
 
     def _path(self, name: str) -> str:
         return os.path.join(self.cfg.model_dir, name)
 
     def _open(self, path: str) -> ort.InferenceSession:
         try:
-            return ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+            return ort.InferenceSession(
+                path,
+                sess_options=self._session_options(),
+                providers=self.active_providers,
+            )
         except Exception as exc:
             raise ModelUnavailable(
                 f"模型 {os.path.basename(path)} 无法加载：{exc}"

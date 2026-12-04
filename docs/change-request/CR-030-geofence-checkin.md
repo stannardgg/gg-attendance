@@ -187,12 +187,20 @@ admin-web ── getCurrentPosition() ──▶ POST /agent/session { location }
 
 ```yaml
 geo-mcp:
-  image: node:24-alpine
-  command: sh -c "npx -y supergateway --stdio 'npx -y osm-mcp@0.3.2' --outputTransport streamableHttp --port 8811"
+  build:
+    context: ..
+    dockerfile: deploy/docker/geo-mcp.Dockerfile
+    args:
+      REGISTRY: ${DOCKER_REGISTRY:-docker.io}
+  image: fa/geo-mcp:1.0.0
   environment:
     OSM_ALLOW_TOOLS: geocode,reverse_geocode,straight_line_distance
     OSM_USER_AGENT: gg-attendance/1.0 (+https://github.com/gg-attendance)
 ```
+
+`deploy/docker/geo-mcp.Dockerfile` 在构建期按 `NPM_REGISTRY`（默认 npmmirror）预装
+`supergateway@4.4.0` 与 `osm-mcp@0.3.2`，容器启动不再 `npx -y` 现拉包——避免运行期
+依赖公网 npm 与隐式版本漂移，同时规避国内拉取 `node:24-alpine` 基础镜像的 EOF/重置。
 
 Agent 注入 `GEO_MCP_URL=http://geo-mcp:8811/mcp`；`GEO_MAX_AGE_SEC`（默认 1800 秒）
 控制教师定位在助手里的有效期，过期后发起签到会被拒绝。

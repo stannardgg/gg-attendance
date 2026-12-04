@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, ApiError, messageOf } from '@/shared/api/client'
 import type { ClassRow, CourseRow, SessionRow } from '@/shared/api/types'
 import { currentPosition, GeoError, geoMessage, type GeoFix } from '@/shared/utils/geolocation'
+import GeofenceMapPicker from './components/GeofenceMapPicker.vue'
 
 const router = useRouter()
 const step = ref(0)
@@ -50,10 +51,140 @@ const lateLabel = computed(() => {
   return m >= 1 ? `${m} 分钟` : `${sec} 秒`
 })
 
+/** 迟到阈值按分钟输入（后端仍按秒存）。 */
+const lateMinutes = computed<number | undefined>({
+  get: () => (picked.lateAfterSec == null ? undefined : Math.round(picked.lateAfterSec / 60)),
+  set: (v) => {
+    picked.lateAfterSec = v == null ? undefined : v * 60
+  }
+})
+const LATE_PRESETS = [3, 5, 10, 15]
+
+/* ---------------- 常用教室位置（仅存本机浏览器） ---------------- */
+
+interface SavedRoom {
+  name: string
+  lat: number
+  lng: number
+  radiusM?: number
+}
+const ROOMS_KEY = 'gg.admin.rooms'
+const rooms = ref<SavedRoom[]>([])
+try {
+  const raw = JSON.parse(localStorage.getItem(ROOMS_KEY) || '[]')
+  if (Array.isArray(raw)) rooms.value = raw.filter((r) => r && typeof r.name === 'string')
+} catch {
+  rooms.value = []
+}
+function persistRooms() {
+  try {
+    localStorage.setItem(ROOMS_KEY, JSON.stringify(rooms.value))
+  } catch {
+    /* 隐私模式写不进去：本次会话内仍可用 */
+  }
+}
+const anchorSource = ref<'live' | 'history' | 'room' | 'map'>('live')
+
+async function saveRoom() {
+  if (!anchor.value) return
+  let name: string
+  try {
+    const { value } = await ElMessageBox.prompt('给这个位置起个名字，例如「第一教学楼 302」', '保存为常用教室', {
+      inputValue: '',
+      inputPattern: /\S+/,
+      inputErrorMessage: '名称不能为空'
+    })
+    name = value.trim()
+  } catch {
+    return
+  }
+  const entry: SavedRoom = { name, lat: anchor.value.lat, lng: anchor.value.lng, radiusM: picked.radiusM }
+  rooms.value = [entry, ...rooms.value.filter((r) => r.name !== name)].slice(0, 20)
+  persistRooms()
+  ElMessage.success('已保存')
+}
+
+function useRoom(r: SavedRoom) {
+  // 常用教室坐标是教师当时在现场取到的 WGS84 定位
+  anchor.value = { lat: r.lat, lng: r.lng, accuracyM: null, coordSystem: 'WGS84' }
+  anchorAt.value = ''
+  anchorError.value = ''
+  anchorSource.value = 'room'
+  if (r.radiusM) picked.radiusM = r.radiusM
+}
+
+function onMapPick(pt: { lat: number; lng: number }) {
+  anchor.value = { lat: pt.lat, lng: pt.lng, accuracyM: null, coordSystem: 'WGS84' }
+  anchorAt.value = ''
+  anchorError.value = ''
+  anchorSource.value = 'map'
+}
+
+function removeRoom(r: SavedRoom) {
+  rooms.value = rooms.value.filter((x) => x !== r)
+  persistRooms()
+}
+
+/* ---------------- 一键复开：最近的「班级 × 课程」 ---------------- */
+
+const recent = ref<SessionRow[]>([])
+
+async function loadRecent() {
+  try {
+    const data = await api.get<{ items: SessionRow[] }>('/api/v1/admin/sessions', { page: 1, size: 30 })
+    const seen = new Set<string>()
+    const list: SessionRow[] = []
+    for (const s of data.items ?? []) {
+      const key = `${s.classId}-${s.courseId}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      list.push(s)
+      if (list.length >= 3) break
+    }
+    recent.value = list
+  } catch {
+    /* 只影响快捷卡片 */
+  }
+}
+
+function minutesBetween(a: string, b: string): number | null {
+  const ms = new Date(b).getTime() - new Date(a).getTime()
+  return Number.isFinite(ms) && ms > 0 ? Math.round(ms / 60000) : null
+}
+
+function reopen(s: SessionRow) {
+  const cls = classes.value.find((c) => c.id === s.classId)
+  const crs = courses.value.find((c) => c.id === s.courseId)
+  if (!cls || !crs) {
+    ElMessage.warning('该班级或课程已归档或不在你的授权范围内，无法复开')
+    return
+  }
+  picked.classRow = cls
+  picked.courseRow = crs
+  picked.title = ''
+  picked.title = autoTitle()
+  const dur = minutesBetween(s.startAt, s.endAt)
+  if (dur) picked.durationMinutes = Math.min(240, Math.max(1, dur))
+  picked.lateAfterSec = s.lateAfterSec
+  picked.allowAppeal = s.allowAppeal
+  picked.locationRequired = s.locationRequired ?? true
+  if (s.radiusM) picked.radiusM = s.radiusM
+  if (s.anchorLat != null && s.anchorLng != null) {
+    anchor.value = { lat: s.anchorLat, lng: s.anchorLng, accuracyM: null, coordSystem: 'WGS84' }
+    anchorAt.value = ''
+    anchorError.value = ''
+    anchorSource.value = 'history'
+  } else {
+    anchor.value = null
+  }
+  toConfirm()
+}
+
 const anchorLabel = computed(() => {
   if (!anchor.value) return ''
   const a = anchor.value.accuracyM
-  return `${anchor.value.lat.toFixed(5)}, ${anchor.value.lng.toFixed(5)}`
+  const src = { live: '', history: '沿用上次场次位置 · ', room: '常用教室位置 · ', map: '地图选点 · ' }[anchorSource.value]
+  return `${src}${anchor.value.lat.toFixed(5)}, ${anchor.value.lng.toFixed(5)}`
     + (a == null ? '' : ` · 精度约 ${a} 米`)
 })
 
@@ -64,6 +195,7 @@ async function captureAnchor() {
   try {
     anchor.value = await currentPosition(12_000)
     anchorAt.value = new Date().toLocaleTimeString()
+    anchorSource.value = 'live'
   } catch (err) {
     anchor.value = null
     anchorError.value = err instanceof GeoError ? geoMessage(err.reason) : '暂时无法获取位置'
@@ -162,7 +294,10 @@ async function submit() {
   }
 }
 
-onMounted(loadOrg)
+onMounted(async () => {
+  await loadOrg()
+  void loadRecent()
+})
 </script>
 
 <template>
@@ -182,6 +317,16 @@ onMounted(loadOrg)
 
       <!-- 1. 班级 -->
       <div v-show="step === 0" class="step-body">
+        <div v-if="recent.length" class="recent">
+          <span class="recent-label">一键复开</span>
+          <div v-for="s in recent" :key="s.id" class="recent-card" @click="reopen(s)">
+            <div class="recent-main">{{ s.className || `班级 #${s.classId}` }} × {{ s.courseName || `课程 #${s.courseId}` }}</div>
+            <div class="recent-sub">
+              {{ minutesBetween(s.startAt, s.endAt) ?? '—' }} 分钟 · 迟到 {{ Math.round(s.lateAfterSec / 60) }} 分钟
+              <template v-if="s.locationRequired"> · 含位置</template>
+            </div>
+          </div>
+        </div>
         <el-input v-model="keywordClass" placeholder="搜索班级名称或班级码" clearable style="width: 280px" />
         <el-empty v-if="!filteredClasses.length" description="没有可选班级，先到「班级管理」建班" />
         <div class="cards">
@@ -223,7 +368,7 @@ onMounted(loadOrg)
           <b>{{ picked.classRow?.name }}</b> × <b>{{ picked.courseRow?.name }}</b>
           <el-button link type="primary" @click="step = 0">重选</el-button>
         </div>
-        <el-form label-width="110px" style="max-width: 520px">
+        <el-form label-width="110px" style="max-width: 660px">
           <el-form-item label="场次标题">
             <el-input v-model="picked.title" maxlength="120" show-word-limit />
           </el-form-item>
@@ -232,8 +377,18 @@ onMounted(loadOrg)
             <span class="unit">分钟</span>
           </el-form-item>
           <el-form-item label="迟到阈值">
-            <el-input-number v-model="picked.lateAfterSec" :min="0" :max="7200" :step="60" />
-            <span class="unit">秒 · 当前 {{ lateLabel }}后签到记为迟到</span>
+            <el-input-number v-model="lateMinutes" :min="0" :max="120" :step="1" />
+            <span class="unit">分钟 · 开始 {{ lateLabel }}后签到记为迟到</span>
+            <div class="chips">
+              <el-check-tag
+                v-for="m in LATE_PRESETS"
+                :key="m"
+                :checked="lateMinutes === m"
+                @change="lateMinutes = m"
+              >
+                {{ m }} 分钟
+              </el-check-tag>
+            </div>
           </el-form-item>
           <el-form-item label="允许申诉">
             <el-switch v-model="picked.allowAppeal" />
@@ -257,7 +412,31 @@ onMounted(loadOrg)
                   <span v-if="anchor" class="unit">
                     {{ anchorLabel }}<template v-if="anchorAt"> · {{ anchorAt }}</template>
                   </span>
-                  <span v-else class="unit">未获取 —— 没有圆心，学生无法通过校验</span>
+                  <span v-else class="unit">未获取 —— 可点击下方地图直接选点，或选用常用教室</span>
+                </div>
+                <GeofenceMapPicker
+                  :lat="anchor?.lat ?? null"
+                  :lng="anchor?.lng ?? null"
+                  :radius-m="picked.radiusM ?? 200"
+                  @pick="onMapPick"
+                />
+                <div class="rooms">
+                  <span class="unit-label">常用教室</span>
+                  <el-tag
+                    v-for="r in rooms"
+                    :key="r.name"
+                    class="room"
+                    effect="plain"
+                    closable
+                    @click="useRoom(r)"
+                    @close="removeRoom(r)"
+                  >
+                    {{ r.name }}
+                  </el-tag>
+                  <el-button v-if="anchor && anchorSource !== 'room'" link type="primary" @click="saveRoom">
+                    保存当前位置为常用教室
+                  </el-button>
+                  <span v-if="!rooms.length && !anchor" class="unit">获取位置后可保存，下次一键选用</span>
                 </div>
                 <el-alert
                   v-if="anchorError"
@@ -283,18 +462,19 @@ onMounted(loadOrg)
         <el-descriptions :column="2" border style="margin: 20px auto; max-width: 720px">
           <el-descriptions-item label="场次标题">{{ picked.title }}</el-descriptions-item>
           <el-descriptions-item label="应到人数">
-            约 {{ picked.classRow?.studentCount }} 人（创建时快照该班在读学生）
+            约 {{ picked.classRow?.studentCount }} 人（创建时快照该班在读学生，另含经课程跨班授权的学生）
           </el-descriptions-item>
           <el-descriptions-item label="签到时长">{{ picked.durationMinutes ?? 90 }} 分钟</el-descriptions-item>
           <el-descriptions-item label="迟到阈值">{{ lateLabel }}</el-descriptions-item>
           <el-descriptions-item label="允许申诉">{{ picked.allowAppeal ? '是' : '否' }}</el-descriptions-item>
           <el-descriptions-item label="位置校验">
             <template v-if="picked.locationRequired">
-              开启 · 半径 {{ picked.radiusM ?? 200 }} 米<template v-if="anchor"> · 圆心已取</template>
+              开启 · 半径 {{ picked.radiusM ?? 200 }} 米<template v-if="anchor"> · {{ anchorLabel }}</template>
+              <el-button link type="primary" :loading="locating" @click="captureAnchor">重新定位</el-button>
             </template>
             <template v-else>关闭（学生位置仅记录，不拦截）</template>
           </el-descriptions-item>
-          <el-descriptions-item label="讲师">{{ picked.classRow?.ownerTeacherName || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="班级负责人">{{ picked.classRow?.ownerTeacherName || '—' }}</el-descriptions-item>
         </el-descriptions>
         <el-alert type="warning" :closable="false" show-icon style="max-width: 720px; margin: 0 auto 18px">
           请核对「班级 × 课程」是否选反 —— 应到名单由班级决定，签到率统计由课程归类，两者不能互换。
@@ -381,6 +561,56 @@ onMounted(loadOrg)
 .tip {
   font-size: 12px;
   color: #909399;
+}
+.recent {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.recent-label {
+  align-self: center;
+  font-size: 13px;
+  color: #606266;
+}
+.recent-card {
+  border: 1px dashed #b3d8ff;
+  background: #ecf5ff;
+  border-radius: 8px;
+  padding: 8px 14px;
+  cursor: pointer;
+  transition: box-shadow 0.2s;
+}
+.recent-card:hover {
+  box-shadow: 0 2px 10px rgba(64, 158, 255, 0.25);
+}
+.recent-main {
+  font-size: 14px;
+  font-weight: 600;
+  color: #303133;
+}
+.recent-sub {
+  font-size: 12px;
+  color: #909399;
+  margin-top: 2px;
+}
+.chips {
+  display: flex;
+  gap: 6px;
+  margin-left: 10px;
+}
+.rooms {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.unit-label {
+  font-size: 12px;
+  color: #606266;
+}
+.room {
+  cursor: pointer;
 }
 .unit {
   margin-left: 10px;

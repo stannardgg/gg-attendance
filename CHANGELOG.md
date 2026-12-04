@@ -7,7 +7,28 @@
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-04
+
 ### Added
+- **技术架构与性能四向优化（CR-031）**：
+  1. **配置同源化**：新增 `SysConfigReader`（15s 缓存 + 写后事务提交失效 + Redis 跨实例广播），
+     `CheckinService.passThreshold()`、`CheckinAttemptService.maxRetry()` 与
+     `InternalVectorController` 统一读取 `sys_config`；`VectorSync` 同步 `passThreshold` /
+     `marginThreshold` / `multiFaceMinPx`，消除 Java 硬编码常量与双端阈值漂移。
+  2. **人脸推理与检索优化**：
+     - `InternalVectorController` 增补基于表行指纹 + 阈值的 `ETag / 304 Not Modified` 条件请求及单槽快照缓存；
+     - `VectorIndex` 改为预排序 + `np.maximum.reduceat` + `argpartition` 向量化聚合，新增 `candidate_ids`
+       会话级子集检索（配合新增 `/internal/sessions/{id}/expected-ids` 并在 `finish` 校验 `sid == student_id`）；
+     - `ModelRegistry` 支持 `ORT_PROVIDERS`（优先 CUDA 自动退回 CPU）与按 worker 数自动均分 `intra_op_num_threads`；
+     - 转头挑战的奇数帧先算 `yaw_proxy`，仅比当前最正脸更接近基线偏航时才补算 ArcFace。
+  3. **多实例广播与离线化 Geo MCP**：
+     - 新增 `RedisPubSubConfig` / `RedisTopicListener`，`LiveBroadcaster`、`AdminChangeBroadcaster` 与
+       `SysConfigReader` 均接入 Redis Pub/Sub 跨实例分发，无 Redis 或异常时自动退回本机投递；
+     - 新增 `deploy/docker/geo-mcp.Dockerfile` 预装锁版本的 `supergateway@4.4.0` + `osm-mcp@0.3.2`，消除启动期 `npx -y`。
+  4. **可观测性与生产安全基线**：
+     - Java 暴露 `/actuator/prometheus`（零外部依赖 `PrometheusEndpoint`）与 `fa_checkin_commit_total` 业务指标；
+     - Python 暴露内网 `/internal/metrics`（帧处理耗时直方图、门禁拒绝分布、同步与索引规模指标），修复 `/face-api/health` 的 `studentCount`/`lastRefreshAt`；
+     - 新增 `ProductionSecurityGuard`（支持 `STRICT_PROD_SECRETS=true` 阻断默认密钥）与 `deploy/scripts/check-prod-secrets.sh`。
 - **签到地理围栏与定位 MCP（CR-030）**：学生签到时校验与教师锚点的直线距离，
   同时把定位能力以 MCP 工具形式开放给大模型。
   - 数据：`V11__checkin_location.sql` 给 `checkin_session` 加锚点/半径/开关，
@@ -52,6 +73,20 @@
   EVT_CONNECTED（1008 关闭）；管理员新建/删除班级 1.5 秒内收到
   EVT_CLASS_CHANGED（scope=class:{id}）。`ws.py` LiveChannel 增加 `path`
   参数以支持新通道（向后兼容）。
+- **管理端与移动端体验重构**：
+  - admin-web：学生/教师/会话页拆出表单与审核组件
+    （`StudentFormDialog`、`StudentImportDialog`、`FaceReviewDialog`、`StudentPasswordRequestTab`、
+    `TeacherFormDialog`、`TeacherProfileRequestTab`、`TeacherScopeDrawer`、`GeofenceMapPicker`），
+    `StudentView` 756 → 434 行、`TeacherView` 737 → 219 行；
+  - 新增全局待办聚合 `pending.ts`：申诉、待审人脸、学生改密申请、教师资料申请四类计数，
+    供顶栏铃铛与侧栏红点共用，`adminLive` 事件驱动实时增减；
+  - 新增跨标签页身份同步 `authSync.ts`：令牌在 Cookie 中无法触发 `storage` 事件，
+    改用 `BroadcastChannel` 广播登录/退出，并在标签页重新可见时比对 JWT `sub` 兜底；
+  - 仪表盘补近 7 天签到趋势图（纯 SVG，无新增依赖）、进行中场次横幅与指标下钻；
+    审计页补动作/对象类型筛选、详情抽屉与字段级 JSON diff（`FieldDiff`）；
+  - mobile-web：新增「我的记录」页（出勤统计卡 + 记录列表）、进行中会话卡片
+    `ActiveSessionCard` 与 `canEnterSession` 前置守卫（申诉待处理、已打卡直接拦截并提示），
+    统一导航工具 `nav.ts`；人脸采集与签到拍摄页流程重做。
 
 ## [1.5.2] - 2026-11-25
 

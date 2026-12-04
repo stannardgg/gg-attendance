@@ -93,6 +93,7 @@ public class SecurityConfig {
                                 "/api/v1/auth/refresh",
                                 "/api/v1/auth/student/activate",
                                 "/actuator/health",
+                                "/actuator/prometheus",
                                 "/error",
                                 "/v3/api-docs/**").permitAll()
                         // /internal/** 不对公网暴露（§6.4），鉴权交给 InternalTokenFilter

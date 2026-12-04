@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import { auth, loadMe, logout } from '@/shared/store/auth'
 import { getRefreshToken, getToken } from '@/shared/api/client'
+import { safePath } from '@/shared/utils/nav'
 
 const routes: RouteRecordRaw[] = [
   { path: '/login', name: 'login', component: () => import('@/features/auth/LoginView.vue'), meta: { public: true } },
@@ -10,7 +11,12 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/features/auth/ActivateView.vue'),
     meta: { public: true }
   },
-  { path: '/', name: 'home', component: () => import('@/features/notice/HomeView.vue') },
+  {
+    path: '/',
+    name: 'home',
+    component: () => import('@/features/notice/HomeView.vue'),
+    meta: { tab: true }
+  },
   {
     path: '/checkin',
     name: 'checkin-entry',
@@ -29,14 +35,27 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/features/face/EnrollView.vue')
   },
   { path: '/appeal/:sid', name: 'appeal', component: () => import('@/features/appeal/AppealView.vue') },
-  { path: '/me', name: 'me', component: () => import('@/features/profile/MeView.vue') },
+  {
+    path: '/records',
+    name: 'records',
+    component: () => import('@/features/records/RecordsView.vue'),
+    meta: { tab: true }
+  },
+  { path: '/me', name: 'me', component: () => import('@/features/profile/MeView.vue'), meta: { tab: true } },
   { path: '/:pathMatch(.*)*', redirect: '/' }
 ]
 
 const router = createRouter({ history: createWebHistory('/m/'), routes })
 
 router.beforeEach(async (to) => {
-  if (to.meta.public) return true
+  if (to.meta.public) {
+    // 已登录再访问登录/激活页没有意义：直接送回原目标或首页，避免返回键把人退进登录页
+    if ((getToken() || getRefreshToken())) {
+      if (!auth.ready) await loadMe()
+      if (auth.profile?.role === 'STUDENT') return safePath(to.query.redirect, '/')
+    }
+    return true
+  }
   // 只有 access 也可能只是过期了：只要 refresh cookie 还在就先放行，
   // loadMe 里会静默续期——直接踢登录页会打断「刷新后仍是当前用户」。
   if (!getToken() && !getRefreshToken()) {

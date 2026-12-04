@@ -34,9 +34,15 @@ const grouped = computed(() => {
   return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]))
 })
 
-const dirty = computed(() =>
-  rows.value.filter((r) => drafts.value[r.configKey] !== undefined && drafts.value[r.configKey] !== r.configValue)
-)
+function isRowDirty(row: ConfigRow): boolean {
+  return drafts.value[row.configKey] !== undefined && drafts.value[row.configKey] !== row.configValue
+}
+
+const dirty = computed(() => rows.value.filter(isRowDirty))
+
+function rowClass({ row }: { row: ConfigRow }) {
+  return isRowDirty(row) ? 'row-dirty' : ''
+}
 
 async function load() {
   loading.value = true
@@ -52,7 +58,17 @@ async function load() {
 }
 
 function onChange(row: ConfigRow, value: string) {
+  if (value === row.configValue) {
+    revertRow(row)
+    return
+  }
   drafts.value = { ...drafts.value, [row.configKey]: value }
+}
+
+function revertRow(row: ConfigRow) {
+  const next = { ...drafts.value }
+  delete next[row.configKey]
+  drafts.value = next
 }
 
 async function save() {
@@ -89,15 +105,48 @@ function reset() {
   drafts.value = {}
 }
 
-/** 值类型决定控件：布尔给开关，其余给文本框，避免把 true 写成 True 再被拒。 */
+/* ---------------- 按 valueType 渲染对应控件 ---------------- */
+
 function isBool(row: ConfigRow) {
-  return row.valueType === 'BOOL'
+  return row.valueType === 'BOOL' || row.valueType === 'BOOLEAN'
 }
+function isInt(row: ConfigRow) {
+  return row.valueType === 'INT' || row.valueType === 'INTEGER' || row.valueType === 'LONG'
+}
+function isDecimal(row: ConfigRow) {
+  return row.valueType === 'DECIMAL' || row.valueType === 'FLOAT' || row.valueType === 'DOUBLE' || row.valueType === 'NUMBER'
+}
+
 function boolValue(row: ConfigRow) {
   return (drafts.value[row.configKey] ?? row.configValue) === 'true'
 }
 function setBool(row: ConfigRow, v: boolean) {
   onChange(row, v ? 'true' : 'false')
+}
+
+function numValue(row: ConfigRow): number | undefined {
+  const raw = drafts.value[row.configKey] ?? row.configValue
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+function setNum(row: ConfigRow, v: number | undefined | null) {
+  if (v === undefined || v === null || !Number.isFinite(v)) return
+  onChange(row, isInt(row) ? String(Math.round(v)) : String(v))
+}
+
+/** 根据配置键语义推断合理的数值范围，避免把相似度填成 >1 或负数 */
+function numMeta(row: ConfigRow) {
+  const k = row.configKey.toUpperCase()
+  if (isDecimal(row)) {
+    if (k.includes('THRESHOLD') || k.includes('RATIO') || k.includes('SCORE') || k.includes('SIM')) {
+      return { min: 0, max: 1, step: 0.01, precision: 3 }
+    }
+    return { min: 0, max: 100000, step: 0.1, precision: 2 }
+  }
+  if (k.includes('SEC') || k.includes('TTL')) return { min: 0, max: 86400, step: 10 }
+  if (k.includes('MIN') && k.includes('DURATION')) return { min: 1, max: 1440, step: 5 }
+  if (k.includes('RADIUS')) return { min: 10, max: 5000, step: 10 }
+  return { min: 0, max: 1000000, step: 1 }
 }
 
 onMounted(load)
@@ -108,7 +157,7 @@ onMounted(load)
     <div class="page-head">
       <h2>系统配置</h2>
       <div>
-        <el-button :disabled="!dirty.length" @click="reset">放弃改动</el-button>
+        <el-button :disabled="!dirty.length" @click="reset">放弃全部改动</el-button>
         <el-button type="primary" :disabled="!dirty.length" :loading="saving" @click="save">
           保存{{ dirty.length ? `（${dirty.length}）` : '' }}
         </el-button>
@@ -124,6 +173,7 @@ onMounted(load)
           <el-radio-button value="AGENT">智能助手</el-radio-button>
           <el-radio-button value="SYSTEM">系统</el-radio-button>
         </el-radio-group>
+        <span v-if="dirty.length" class="dirty-tip">有 {{ dirty.length }} 项未保存修改（浅黄底色行）</span>
       </div>
 
       <el-empty v-if="!grouped.length" description="没有配置项" />
@@ -133,32 +183,64 @@ onMounted(load)
           <b>{{ categoryLabel[cat] || cat }}</b>
           <span class="hint">{{ categoryHint[cat] || '' }}</span>
         </div>
-        <el-table :data="list" size="small" border>
+        <el-table :data="list" size="small" border :row-class-name="rowClass">
           <el-table-column prop="configKey" label="键" width="230">
             <template #default="{ row }">
               <span class="mono">{{ row.configKey }}</span>
               <el-tag v-if="!row.editable" size="small" type="info" style="margin-left: 6px">只读</el-tag>
             </template>
           </el-table-column>
-          <el-table-column prop="description" label="说明" min-width="230">
+          <el-table-column prop="description" label="说明" min-width="220">
             <template #default="{ row }">{{ row.description || '—' }}</template>
           </el-table-column>
           <el-table-column prop="valueType" label="类型" width="90" />
-          <el-table-column label="值" width="260">
+          <el-table-column label="值" width="280">
             <template #default="{ row }">
-              <el-switch
-                v-if="isBool(row)"
-                :model-value="boolValue(row)"
-                :disabled="!row.editable"
-                @update:model-value="(v: any) => setBool(row, !!v)"
-              />
-              <el-input
-                v-else
-                :model-value="drafts[row.configKey] ?? row.configValue"
-                :disabled="!row.editable"
-                size="small"
-                @update:model-value="(v: string) => onChange(row, v)"
-              />
+              <div class="val-cell">
+                <el-switch
+                  v-if="isBool(row)"
+                  :model-value="boolValue(row)"
+                  :disabled="!row.editable"
+                  @update:model-value="(v: any) => setBool(row, !!v)"
+                />
+                <el-input-number
+                  v-else-if="isInt(row)"
+                  :model-value="numValue(row)"
+                  :disabled="!row.editable"
+                  :min="numMeta(row).min"
+                  :max="numMeta(row).max"
+                  :step="numMeta(row).step"
+                  :precision="0"
+                  size="small"
+                  controls-position="right"
+                  style="width: 170px"
+                  @update:model-value="(v: number | undefined) => setNum(row, v)"
+                />
+                <el-input-number
+                  v-else-if="isDecimal(row)"
+                  :model-value="numValue(row)"
+                  :disabled="!row.editable"
+                  :min="numMeta(row).min"
+                  :max="numMeta(row).max"
+                  :step="numMeta(row).step"
+                  :precision="numMeta(row).precision"
+                  size="small"
+                  controls-position="right"
+                  style="width: 170px"
+                  @update:model-value="(v: number | undefined) => setNum(row, v)"
+                />
+                <el-input
+                  v-else
+                  :model-value="drafts[row.configKey] ?? row.configValue"
+                  :disabled="!row.editable"
+                  size="small"
+                  style="flex: 1"
+                  @update:model-value="(v: string) => onChange(row, v)"
+                />
+                <el-button v-if="isRowDirty(row)" link type="warning" size="small" @click="revertRow(row)">
+                  还原
+                </el-button>
+              </div>
             </template>
           </el-table-column>
           <el-table-column label="更新时间" width="170">
@@ -181,9 +263,16 @@ onMounted(load)
 .filters {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   margin-bottom: 12px;
   flex-wrap: wrap;
+}
+.dirty-tip {
+  font-size: 12px;
+  color: #b45309;
+  background: #fef3c7;
+  padding: 2px 10px;
+  border-radius: 999px;
 }
 .group {
   margin-bottom: 18px;
@@ -194,6 +283,14 @@ onMounted(load)
   gap: 10px;
   margin-bottom: 8px;
   flex-wrap: wrap;
+}
+.val-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+:deep(.el-table .row-dirty) {
+  --el-table-tr-bg-color: #fffbeb;
 }
 .hint {
   font-size: 12px;

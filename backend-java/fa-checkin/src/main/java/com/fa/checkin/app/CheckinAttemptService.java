@@ -1,6 +1,7 @@
 package com.fa.checkin.app;
 
 import com.fa.checkin.api.dto.CheckinDtos;
+import com.fa.infra.config.SysConfigReader;
 import java.time.LocalDateTime;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
@@ -26,25 +27,26 @@ import org.springframework.transaction.annotation.Transactional;
  *       （旧票据在达到上限后不得再开挑战）。
  * </ul>
  *
- * <p>上限取 {@code app.checkin.max-retry}（默认 3，对应项目文档 §4.4.3 与
- * FA-3005 的 note）。sys_config 的 CHECKIN_MAX_RETRY 行已由 V7 修正为 3 供
- * 管理端查看；与 PASS_THRESHOLD 同一立场：fa-checkin 接配置中心前先吃环境变量。
+ * <p>上限取 {@code sys_config.CHECKIN_MAX_RETRY}（V7 种子为 3，管理端可调），
+ * 缺省回落 {@code app.checkin.max-retry}（默认 3，对应项目文档 §4.4.3 与 FA-3005）。
  */
 @Service
 public class CheckinAttemptService {
 
     private final JdbcTemplate jdbc;
+    private final SysConfigReader sysConfig;
+    private final int defaultMaxRetry;
 
-    private final int maxRetry;
-
-    public CheckinAttemptService(JdbcTemplate jdbc,
-                                 @Value("${app.checkin.max-retry:3}") int maxRetry) {
+    public CheckinAttemptService(JdbcTemplate jdbc, SysConfigReader sysConfig,
+                                 @Value("${app.checkin.max-retry:3}") int defaultMaxRetry) {
         this.jdbc = jdbc;
-        this.maxRetry = maxRetry;
+        this.sysConfig = sysConfig;
+        this.defaultMaxRetry = defaultMaxRetry;
     }
 
     public int maxRetry() {
-        return maxRetry;
+        int v = sysConfig.integer("CHECKIN_MAX_RETRY", defaultMaxRetry);
+        return v >= 1 ? v : defaultMaxRetry;
     }
 
     /**
@@ -78,7 +80,7 @@ public class CheckinAttemptService {
                  WHERE session_id = ? AND student_id = ?
                 """, rs -> rs.next() ? rs.getInt(1) : 0, sessionId, studentId);
         int failCount = count == null ? 0 : count;
-        int retryLeft = Math.max(0, maxRetry - failCount);
+        int retryLeft = Math.max(0, maxRetry() - failCount);
         return new CheckinDtos.AttemptData(sessionId, failCount, retryLeft, retryLeft == 0);
     }
 }

@@ -57,6 +57,15 @@ def optional_status() -> dict[str, bool]:
     return {"landmark": _registry.lmd is not None, "liveness": _registry.live is not None}
 
 
+def runtime_info() -> dict:
+    if _registry is None:
+        return {"providers": ["CPUExecutionProvider"], "intraThreads": 1}
+    return {
+        "providers": list(_registry.active_providers),
+        "intraThreads": _registry.intra_threads,
+    }
+
+
 def detector() -> Detector:
     return _detector
 

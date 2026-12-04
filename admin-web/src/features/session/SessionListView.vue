@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, messageOf } from '@/shared/api/client'
 import type { ClassRow, CourseRow, SessionRow } from '@/shared/api/types'
 
+const route = useRoute()
 const router = useRouter()
 const loading = ref(false)
 const rows = ref<SessionRow[]>([])
@@ -100,9 +101,21 @@ function rate(row: SessionRow) {
 }
 
 onMounted(() => {
+  if (route.query.today === '1') {
+    const d = new Date()
+    const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    query.range = [today, today]
+  }
+  if (typeof route.query.status === 'string') query.status = route.query.status
   load()
   loadOrg()
 })
+
+/** 任何筛选条件 / 每页条数变化都回到第 1 页，否则在后几页改筛选会看到空表 */
+function search() {
+  page.value = 1
+  return load()
+}
 </script>
 
 <template>
@@ -114,13 +127,13 @@ onMounted(() => {
 
     <el-card shadow="never">
       <div class="filters">
-        <el-select v-model="query.classId" clearable filterable placeholder="全部班级" style="width: 180px" @change="load">
+        <el-select v-model="query.classId" clearable filterable placeholder="全部班级" style="width: 180px" @change="search">
           <el-option v-for="c in classes" :key="c.id" :label="c.name" :value="c.id" />
         </el-select>
-        <el-select v-model="query.courseId" clearable filterable placeholder="全部课程" style="width: 180px" @change="load">
+        <el-select v-model="query.courseId" clearable filterable placeholder="全部课程" style="width: 180px" @change="search">
           <el-option v-for="c in courses" :key="c.id" :label="c.name" :value="c.id" />
         </el-select>
-        <el-select v-model="query.status" clearable placeholder="全部状态" style="width: 130px" @change="load">
+        <el-select v-model="query.status" clearable placeholder="全部状态" style="width: 130px" @change="search">
           <el-option label="进行中" value="ACTIVE" />
           <el-option label="已结束" value="CLOSED" />
           <el-option label="已取消" value="CANCELLED" />
@@ -132,9 +145,9 @@ onMounted(() => {
           start-placeholder="开始日期"
           end-placeholder="结束日期"
           style="width: 250px"
-          @change="load"
+          @change="search"
         />
-        <el-button @click="load">查询</el-button>
+        <el-button @click="search">查询</el-button>
       </div>
 
       <el-table :data="rows" v-loading="loading">
@@ -182,11 +195,13 @@ onMounted(() => {
 
       <el-pagination
         v-model:current-page="page"
-        :page-size="size"
+        v-model:page-size="size"
+        :page-sizes="[10, 20, 50, 100]"
         :total="total"
-        layout="total, prev, pager, next"
+        layout="total, sizes, prev, pager, next"
         style="margin-top: 12px; justify-content: flex-end"
         @current-change="load"
+        @size-change="search"
       />
     </el-card>
   </div>

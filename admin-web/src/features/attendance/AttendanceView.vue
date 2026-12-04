@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
-import { useRoute } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { useRoute, useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, messageOf } from '@/shared/api/client'
 import type { AttendanceRow, ClassRow, CourseRow } from '@/shared/api/types'
 
 const route = useRoute()
+const router = useRouter()
 const loading = ref(false)
+const exporting = ref(false)
 const rows = ref<AttendanceRow[]>([])
 const total = ref(0)
 const page = ref(1)
@@ -95,7 +97,15 @@ const patch = reactive({
 
 function openPatch(row: AttendanceRow) {
   if (row.id === null) {
-    ElMessage.info('这位同学还没签到，没有可调整的考勤记录；请用 Agent 的「标记请假」或等结束后补录')
+    ElMessageBox.confirm(
+      `「${row.studentName}」所在场次仍在签到中，尚未生成落库考勤记录。你可以前往「实时大屏」查看/结束签到后再改状态，或前往「智能助手」让助手代为预登记请假。`,
+      '场次进行中',
+      { confirmButtonText: '前往实时大屏', cancelButtonText: '打开智能助手', distinguishCancelAndClose: true, type: 'info' }
+    )
+      .then(() => router.push(`/sessions/${row.sessionId}/live`))
+      .catch((act) => {
+        if (act === 'cancel') router.push('/agent')
+      })
     return
   }
   patch.row = row
@@ -130,11 +140,15 @@ async function savePatch() {
 /* ---------------- 导出 ---------------- */
 
 async function exportXlsx() {
+  exporting.value = true
   try {
     const blob = await api.download('/api/v1/admin/attendance/export', {
       sessionId: query.sessionId,
       classId: query.classId,
       courseId: query.courseId,
+      // 带上当前筛选的状态与学生关键字：否则「筛了缺勤再导出」拿到的是全量
+      status: query.status,
+      studentKeyword: query.studentKeyword.trim(),
       dateFrom: query.range?.[0],
       dateTo: query.range?.[1]
     })
@@ -147,7 +161,26 @@ async function exportXlsx() {
     ElMessage.success('已导出（缺勤学生整行红底高亮）')
   } catch (err) {
     ElMessage.error(messageOf(err))
+  } finally {
+    exporting.value = false
   }
+}
+
+/** 任何筛选条件变化都回到第 1 页：否则在第 5 页改筛选会看到空表 */
+function search() {
+  page.value = 1
+  return load()
+}
+
+function onSizeChange() {
+  page.value = 1
+  return load()
+}
+
+function rowClass({ row }: { row: AttendanceRow }) {
+  if (row.rejectGate) return 'row-gate'
+  if (row.status === 'ABSENT') return 'row-absent'
+  return ''
 }
 
 function reset() {
@@ -170,6 +203,14 @@ function fmt(t?: string) {
 onMounted(async () => {
   const sid = Number(route.query.sessionId)
   if (Number.isFinite(sid) && sid > 0) query.sessionId = sid
+  const cid = Number(route.query.classId)
+  if (Number.isFinite(cid) && cid > 0) query.classId = cid
+  if (typeof route.query.status === 'string') query.status = route.query.status
+  if (route.query.today === '1') {
+    const d = new Date()
+    const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    query.range = [today, today]
+  }
   await loadOrg()
   await load()
 })
@@ -179,29 +220,29 @@ onMounted(async () => {
   <div class="page">
     <div class="page-head">
       <h2>考勤查询</h2>
-      <el-button @click="exportXlsx">导出 Excel</el-button>
+      <el-button :loading="exporting" @click="exportXlsx">导出 Excel</el-button>
     </div>
 
     <el-card shadow="never">
       <div class="filters">
-        <el-select v-model="query.classId" clearable filterable placeholder="全部班级" style="width: 170px" @change="load">
+        <el-select v-model="query.classId" clearable filterable placeholder="全部班级" style="width: 170px" @change="search">
           <el-option v-for="c in classes" :key="c.id" :label="c.name" :value="c.id" />
         </el-select>
-        <el-select v-model="query.courseId" clearable filterable placeholder="全部课程" style="width: 170px" @change="load">
+        <el-select v-model="query.courseId" clearable filterable placeholder="全部课程" style="width: 170px" @change="search">
           <el-option v-for="c in courses" :key="c.id" :label="c.name" :value="c.id" />
         </el-select>
-        <el-select v-model="query.status" clearable placeholder="全部状态" style="width: 120px" @change="load">
+        <el-select v-model="query.status" clearable placeholder="全部状态" style="width: 120px" @change="search">
           <el-option v-for="(v, k) in statusLabel" :key="k" :label="v" :value="k" />
         </el-select>
-        <el-input v-model="query.studentKeyword" placeholder="姓名 / 学号" clearable style="width: 170px" @keyup.enter="load" />
+        <el-input v-model="query.studentKeyword" placeholder="姓名 / 学号" clearable style="width: 170px" @keyup.enter="search" />
         <el-date-picker v-model="query.range" type="daterange" value-format="YYYY-MM-DD"
-          start-placeholder="开始" end-placeholder="结束" style="width: 240px" @change="load" />
-        <el-button type="primary" @click="load">查询</el-button>
+          start-placeholder="开始" end-placeholder="结束" style="width: 240px" @change="search" />
+        <el-button type="primary" @click="search">查询</el-button>
         <el-button @click="reset">重置</el-button>
         <el-input v-if="query.sessionId" :model-value="`场次 #${query.sessionId}`" readonly style="width: 130px" />
       </div>
 
-      <el-table :data="rows" v-loading="loading">
+      <el-table :data="rows" v-loading="loading" :row-class-name="rowClass">
         <el-table-column label="学生" width="160">
           <template #default="{ row }">
             <div>{{ row.studentName }}</div>
@@ -248,8 +289,8 @@ onMounted(async () => {
         </el-table-column>
         <el-table-column label="操作" width="110" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" :disabled="row.id === null" @click="openPatch(row)">
-              改状态
+            <el-button link type="primary" @click="openPatch(row)">
+              {{ row.id === null ? '场次进行中' : '改状态' }}
             </el-button>
           </template>
         </el-table-column>
@@ -260,11 +301,13 @@ onMounted(async () => {
 
       <el-pagination
         v-model:current-page="page"
-        :page-size="size"
+        v-model:page-size="size"
+        :page-sizes="[10, 20, 50, 100]"
         :total="total"
-        layout="total, prev, pager, next"
+        layout="total, sizes, prev, pager, next"
         style="margin-top: 12px; justify-content: flex-end"
         @current-change="load"
+        @size-change="onSizeChange"
       />
     </el-card>
 
@@ -308,6 +351,12 @@ onMounted(async () => {
   gap: 10px;
   margin-bottom: 12px;
   flex-wrap: wrap;
+}
+:deep(.el-table .row-absent) {
+  --el-table-tr-bg-color: #fef0f0;
+}
+:deep(.el-table .row-gate) {
+  --el-table-tr-bg-color: #fdf6ec;
 }
 .sub {
   font-size: 12px;

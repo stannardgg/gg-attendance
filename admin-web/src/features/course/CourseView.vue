@@ -327,6 +327,12 @@ onAdminChange(ADMIN_EVENTS.COURSE, () => {
 onAdminChange(ADMIN_EVENTS.COURSE_GRANT, () => {
   if (grantDialog.open) loadGrants()
 })
+
+/** 任何筛选条件 / 每页条数变化都回到第 1 页，否则在后几页改筛选会看到空表 */
+function search() {
+  page.value = 1
+  return load()
+}
 </script>
 
 <template>
@@ -338,10 +344,10 @@ onAdminChange(ADMIN_EVENTS.COURSE_GRANT, () => {
 
     <el-card shadow="never">
       <div class="filters">
-        <el-input v-model="query.keyword" placeholder="名称 / 编码" clearable style="width: 200px" @keyup.enter="load" />
+        <el-input v-model="query.keyword" placeholder="名称 / 编码" clearable style="width: 200px" @keyup.enter="search" />
         <el-input v-model="query.semester" placeholder="学期，如 2026-2027-1" clearable style="width: 190px" />
-        <el-switch v-model="query.showArchived" active-text="显示已归档" @change="load" />
-        <el-button @click="load">查询</el-button>
+        <el-switch v-model="query.showArchived" active-text="显示已归档" @change="search" />
+        <el-button @click="search">查询</el-button>
         <span class="hint">课程不含任何班级字段；一门课可以给任意班级使用。</span>
       </div>
 
@@ -382,11 +388,13 @@ onAdminChange(ADMIN_EVENTS.COURSE_GRANT, () => {
 
       <el-pagination
         v-model:current-page="page"
-        :page-size="size"
+        v-model:page-size="size"
+        :page-sizes="[10, 20, 50, 100]"
         :total="total"
-        layout="total, prev, pager, next"
+        layout="total, sizes, prev, pager, next"
         style="margin-top: 12px; justify-content: flex-end"
         @current-change="load"
+        @size-change="search"
       />
     </el-card>
 

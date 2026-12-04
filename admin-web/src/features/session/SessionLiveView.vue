@@ -10,10 +10,10 @@
  * 取消二维码后左栏只剩大字倒计时：学生端入口地址与入场步骤属于教师口头交代的内容，
  * 投在墙上对已经在场的观众没有信息量，反而挤占名单墙的宽度。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { api, getToken, messageOf } from '@/shared/api/client'
+import { api, getToken, messageOf, refreshAccessToken } from '@/shared/api/client'
 import type { AttendanceRow, SessionRow } from '@/shared/api/types'
 
 const route = useRoute()
@@ -27,7 +27,25 @@ const connected = ref(false)
 const lastHit = ref<{ name: string; status: string; at: number } | null>(null)
 const loading = ref(true)
 
+/** 名单墙筛选：全部 / 未到 / 已到 */
+type WallFilter = 'all' | 'absent' | 'arrived'
+const wallFilter = ref<WallFilter>('all')
+/** 投影主题：深邃暗色 / 高对比亮色（白天强光下的老旧投影仪） */
+const THEME_KEY = 'gg.admin.live.theme'
+const theme = ref<'dark' | 'light'>(localStorage.getItem(THEME_KEY) === 'light' ? 'light' : 'dark')
+function toggleTheme() {
+  theme.value = theme.value === 'dark' ? 'light' : 'dark'
+  localStorage.setItem(THEME_KEY, theme.value)
+}
+const isFullscreen = ref(!!document.fullscreenElement)
+function onFullscreenChange() {
+  isFullscreen.value = !!document.fullscreenElement
+}
+const wallEl = ref<HTMLElement | null>(null)
+
 let ws: WebSocket | null = null
+let pollTimer: number | undefined
+let scrollTimer: number | undefined
 let rosterTimer: number | undefined
 let clock: number | undefined
 let retry = 0
@@ -52,8 +70,54 @@ const sortedRoster = computed(() =>
     return d !== 0 ? d : a.studentNo.localeCompare(b.studentNo)
   })
 )
-const visibleNames = computed(() => sortedRoster.value.filter((r) => r.status !== 'ABSENT'))
-const hiddenCount = computed(() => sortedRoster.value.length - visibleNames.value.length)
+const isArrived = (r: AttendanceRow) => r.status === 'PRESENT' || r.status === 'LATE'
+const arrivedList = computed(() => sortedRoster.value.filter(isArrived))
+const notArrivedList = computed(() => sortedRoster.value.filter((r) => !isArrived(r)))
+const visibleNames = computed(() =>
+  wallFilter.value === 'arrived'
+    ? arrivedList.value
+    : wallFilter.value === 'absent'
+      ? notArrivedList.value
+      : sortedRoster.value
+)
+
+/** 环形出勤率（SVG 圆环） */
+const RING_R = 52
+const RING_C = 2 * Math.PI * RING_R
+const ringOffset = computed(() => RING_C * (1 - (expected.value ? arrived.value / expected.value : 0)))
+
+/** 距迟到线：开始时间 + lateAfterSec；已过线或没有会话头时不显示 */
+const lateRemainSec = computed(() => {
+  if (!session.value || session.value.status !== 'ACTIVE') return 0
+  const line = new Date(session.value.startAt).getTime() + session.value.lateAfterSec * 1000
+  return Math.max(0, Math.round((line - now.value) / 1000))
+})
+const lateRemainText = computed(() => {
+  const s = lateRemainSec.value
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
+})
+
+/* ---------------- 名单墙自动滚动：放不下时慢速轮播，不出现滚动条 ---------------- */
+
+let scrollPauseUntil = 0
+function startAutoScroll() {
+  window.clearInterval(scrollTimer)
+  scrollTimer = window.setInterval(() => {
+    const el = wallEl.value
+    if (!el || el.scrollHeight <= el.clientHeight + 2) return
+    if (Date.now() < scrollPauseUntil) return
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 1) {
+      // 到底停 2.5 秒再回顶
+      scrollPauseUntil = Date.now() + 2500
+      window.setTimeout(() => {
+        if (wallEl.value) wallEl.value.scrollTop = 0
+      }, 2500)
+      return
+    }
+    el.scrollTop += 1
+  }, 40)
+}
+watch(wallFilter, () => nextTick(() => wallEl.value && (wallEl.value.scrollTop = 0)))
 
 async function loadRoster() {
   try {
@@ -106,10 +170,16 @@ async function loadSession() {
 
 /* ---------------- WebSocket ---------------- */
 
-function connect() {
-  if (!getToken()) return
+async function connect() {
+  // 重连发生在后台，没有 401 触发续期：access 过期时先静默换新，否则握手永远被拒
+  const token = getToken() ?? (await refreshAccessToken())
+  if (!alive) return
+  if (!token) {
+    startPolling()
+    return
+  }
   const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-  const url = `${proto}://${location.host}/api/v1/admin/sessions/${sessionId}/live?token=${encodeURIComponent(getToken() as string)}`
+  const url = `${proto}://${location.host}/api/v1/admin/sessions/${sessionId}/live?token=${encodeURIComponent(token)}`
   try {
     ws = new WebSocket(url)
   } catch {
@@ -119,11 +189,14 @@ function connect() {
   ws.onopen = () => {
     connected.value = true
     retry = 0
+    stopPolling()
+    // 断线期间可能漏推送，连上后对账一次
+    void loadRoster()
   }
   ws.onmessage = (evt) => {
     let msg: {
       type?: string
-      data?: { studentName?: string; status?: string; reason?: string }
+      data?: { studentId?: number; studentName?: string; status?: string; reason?: string }
     }
     try {
       msg = JSON.parse(evt.data)
@@ -136,7 +209,11 @@ function connect() {
       const status = msg.data?.status ?? 'PRESENT'
       lastHit.value = { name, status, at: Date.now() }
       // 就地更新，先让大屏「跳」起来；再拉一次做对账，避免漏推送导致数字停住
-      const row = roster.value.find((r) => r.studentName === name && r.status !== status)
+      // 按 studentId 定位：同名学生不会被误标（旧事件没带 studentId 时才退回姓名）
+      const sid = msg.data?.studentId
+      const row = roster.value.find((r) =>
+        (sid != null ? r.studentId === sid : r.studentName === name) && r.status !== status
+      )
       if (row) row.status = status as AttendanceRow['status']
       window.clearTimeout(rosterTimer)
       rosterTimer = window.setTimeout(loadRoster, 1200)
@@ -156,9 +233,53 @@ function connect() {
     if (retry < 5) {
       retry += 1
       window.setTimeout(() => alive && connect(), Math.min(1000 * 2 ** retry, 15000))
+    } else {
+      // 重连超限：降级为 5 秒轻量轮询兜底，数字不会停住
+      startPolling()
     }
   }
   ws.onerror = () => ws?.close()
+}
+
+function startPolling() {
+  if (pollTimer !== undefined) return
+  pollTimer = window.setInterval(() => {
+    void loadRoster()
+    if (session.value?.status === 'ACTIVE') void loadSession()
+  }, 5000)
+}
+function stopPolling() {
+  window.clearInterval(pollTimer)
+  pollTimer = undefined
+}
+
+/* ---------------- 现场补签 / 请假 ---------------- */
+
+const mark = ref<{ open: boolean; row: AttendanceRow | null; saving: boolean }>({
+  open: false,
+  row: null,
+  saving: false
+})
+function openMark(r: AttendanceRow) {
+  mark.value = { open: true, row: r, saving: false }
+}
+async function applyMark(status: 'PRESENT' | 'LEAVE') {
+  const row = mark.value.row
+  if (!row || row.id === null) return
+  mark.value.saving = true
+  try {
+    await api.patch(`/api/v1/admin/attendance/${row.id}`, {
+      status,
+      adjustReason: status === 'PRESENT' ? '课堂现场补签' : '课堂现场请假'
+    })
+    ElMessage.success(status === 'PRESENT' ? `已为 ${row.studentName} 现场补签` : `已为 ${row.studentName} 标记请假`)
+    mark.value.open = false
+    await loadRoster()
+  } catch (err) {
+    ElMessage.error(messageOf(err))
+  } finally {
+    mark.value.saving = false
+  }
 }
 
 /* ---------------- 操作 ---------------- */
@@ -195,13 +316,18 @@ onMounted(async () => {
   await Promise.all([loadSession(), loadRoster()])
   loading.value = false
   clock = window.setInterval(() => (now.value = Date.now()), 1000)
-  connect()
+  document.addEventListener('fullscreenchange', onFullscreenChange)
+  startAutoScroll()
+  void connect()
 })
 
 onBeforeUnmount(() => {
   alive = false
   window.clearTimeout(rosterTimer)
   window.clearInterval(clock)
+  window.clearInterval(scrollTimer)
+  stopPolling()
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
   ws?.close()
 })
 
@@ -226,7 +352,7 @@ const remainText = computed(() => {
 </script>
 
 <template>
-  <div class="screen" v-loading="loading">
+  <div class="screen" :class="{ light: theme === 'light' }" v-loading="loading">
     <!-- 头部：班级 × 课程 并列常驻，不允许只显示其一 -->
     <header class="head">
       <div class="titles">
@@ -245,7 +371,8 @@ const remainText = computed(() => {
         </div>
       </div>
       <div class="ops">
-        <el-button size="small" @click="toggleFullscreen">全屏</el-button>
+        <el-button size="small" @click="toggleTheme">{{ theme === 'dark' ? '高对比亮色' : '深邃暗色' }}</el-button>
+        <el-button size="small" @click="toggleFullscreen">{{ isFullscreen ? '退出全屏' : '全屏' }}</el-button>
         <el-button v-if="session?.status === 'ACTIVE'" size="small" type="warning" @click="endSession">
           结束签到
         </el-button>
@@ -259,6 +386,27 @@ const remainText = computed(() => {
         <div class="remain">
           <span class="num" :class="{ over: remainSec === 0 }">{{ remainText }}</span>
           <span class="unit">{{ remainSec === 0 ? '已结束' : '剩余' }}</span>
+        </div>
+
+        <div class="ring-wrap">
+          <svg viewBox="0 0 120 120" class="ring" role="img" :aria-label="`出勤率 ${rate}`">
+            <circle class="ring-bg" cx="60" cy="60" :r="RING_R" />
+            <circle
+              class="ring-fg"
+              cx="60"
+              cy="60"
+              :r="RING_R"
+              :stroke-dasharray="RING_C"
+              :stroke-dashoffset="ringOffset"
+              transform="rotate(-90 60 60)"
+            />
+            <text x="60" y="58" class="ring-num">{{ rate }}</text>
+            <text x="60" y="78" class="ring-k">{{ arrived }} / {{ expected }}</text>
+          </svg>
+        </div>
+        <div v-if="session?.status === 'ACTIVE'" class="late-line" :class="{ passed: lateRemainSec === 0 }">
+          <template v-if="lateRemainSec > 0">距迟到线 <b>{{ lateRemainText }}</b></template>
+          <template v-else>已过迟到线，此后签到记为迟到</template>
         </div>
       </section>
 
@@ -297,20 +445,52 @@ const remainText = computed(() => {
           </div>
         </transition>
 
-        <div class="wall">
+        <div class="filter-bar">
+          <button class="pill" :class="{ on: wallFilter === 'all' }" @click="wallFilter = 'all'">全部 ({{ expected }})</button>
+          <button class="pill" :class="{ on: wallFilter === 'absent' }" @click="wallFilter = 'absent'">
+            未到 ({{ notArrivedList.length }})
+          </button>
+          <button class="pill" :class="{ on: wallFilter === 'arrived' }" @click="wallFilter = 'arrived'">
+            已到 ({{ arrivedList.length }})
+          </button>
+        </div>
+
+        <div ref="wallEl" class="wall" @mouseenter="scrollPauseUntil = Infinity" @mouseleave="scrollPauseUntil = 0">
           <div
             v-for="r in visibleNames"
             :key="r.studentId"
             class="chip"
-            :class="{ late: r.status === 'LATE', leave: r.status === 'LEAVE' || r.status === 'EXEMPT' }"
+            :class="{
+              late: r.status === 'LATE',
+              leave: r.status === 'LEAVE' || r.status === 'EXEMPT',
+              absent: r.status === 'ABSENT'
+            }"
+            @click="openMark(r)"
           >
             {{ r.studentName }}
           </div>
-          <div v-if="!visibleNames.length" class="empty">等待第一位同学签到…</div>
-          <div v-if="hiddenCount > 0" class="chip more">还有 {{ hiddenCount }} 人未到</div>
+          <div v-if="!visibleNames.length" class="empty">
+            {{ wallFilter === 'absent' ? '全员已到 🎉' : '等待第一位同学签到…' }}
+          </div>
         </div>
       </section>
     </main>
+
+    <el-dialog v-model="mark.open" :title="mark.row?.studentName || ''" width="360px" append-to-body>
+      <p class="mark-tip">
+        {{ mark.row?.studentNo }} · 当前状态：{{ mark.row?.status }}
+      </p>
+      <p v-if="mark.row?.id === null" class="mark-tip">
+        本场进行中，该同学还没有考勤记录；签到结束后会生成缺勤记录，届时可在「考勤查询」中补签或标记请假。
+      </p>
+      <template #footer>
+        <el-button @click="mark.open = false">取消</el-button>
+        <el-button :disabled="mark.row?.id === null" :loading="mark.saving" @click="applyMark('LEAVE')">标记请假</el-button>
+        <el-button type="primary" :disabled="mark.row?.id === null" :loading="mark.saving" @click="applyMark('PRESENT')">
+          现场补签
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -502,7 +682,8 @@ const remainText = computed(() => {
 .wall {
   flex: 1 1 auto;
   min-height: 0;
-  overflow: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
   display: flex;
   flex-wrap: wrap;
   align-content: flex-start;
@@ -526,10 +707,155 @@ const remainText = computed(() => {
   color: #38bdf8;
   border-color: rgba(56, 189, 248, 0.5);
 }
-.chip.more {
-  color: #94a3b8;
+.chip {
+  cursor: pointer;
+}
+.chip.absent {
+  color: #fbbf24;
   background: transparent;
-  border-style: dashed;
+  border: 1px dashed rgba(251, 191, 36, 0.55);
+}
+.wall::-webkit-scrollbar {
+  display: none;
+}
+.filter-bar {
+  display: flex;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+.pill {
+  font-size: clamp(12px, 0.95vw, 16px);
+  padding: 0.5vh 1vw;
+  border-radius: 999px;
+  border: 1px solid #22304d;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+}
+.pill.on {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #fff;
+}
+.ring-wrap {
+  width: clamp(110px, 10vw, 190px);
+}
+.ring {
+  width: 100%;
+  display: block;
+}
+.ring-bg {
+  fill: none;
+  stroke: #1e2a47;
+  stroke-width: 10;
+}
+.ring-fg {
+  fill: none;
+  stroke: #22c55e;
+  stroke-width: 10;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.6s ease;
+}
+.ring-num {
+  fill: #f8fafc;
+  font-size: 24px;
+  font-weight: 700;
+  text-anchor: middle;
+}
+.ring-k {
+  fill: #94a3b8;
+  font-size: 11px;
+  text-anchor: middle;
+}
+.late-line {
+  font-size: clamp(12px, 1vw, 18px);
+  color: #94a3b8;
+}
+.late-line b {
+  color: #f59e0b;
+  font-variant-numeric: tabular-nums;
+  font-size: 1.3em;
+}
+.late-line.passed {
+  color: #f59e0b;
+}
+.mark-tip {
+  margin: 0 0 8px;
+  color: #606266;
+  font-size: 13px;
+}
+
+/* ---------- 高对比亮色主题（白天强光 / 老旧投影仪） ---------- */
+.screen.light {
+  background: #ffffff;
+  color: #111827;
+}
+.light .cls {
+  color: #0f172a;
+}
+.light .crs {
+  color: #0369a1;
+}
+.light .sub,
+.light .stat .k,
+.light .late-line,
+.light .remain .unit,
+.light .ring-k {
+  color: #374151;
+}
+.light .entry-panel,
+.light .stat {
+  background: #f1f5f9;
+}
+.light .remain .num {
+  color: #0369a1;
+}
+.light .stat .v,
+.light .ring-num {
+  color: #0f172a;
+  fill: #0f172a;
+}
+.light .stat.ok .v {
+  color: #15803d;
+}
+.light .stat.warn .v {
+  color: #b45309;
+}
+.light .ring-bg {
+  stroke: #cbd5e1;
+}
+.light .ring-fg {
+  stroke: #15803d;
+}
+.light .chip {
+  background: #e2e8f0;
+  color: #0f172a;
+  border-color: #94a3b8;
+}
+.light .chip.late {
+  color: #b45309;
+  border-color: #b45309;
+  background: #fffbeb;
+}
+.light .chip.leave {
+  color: #0369a1;
+  border-color: #0369a1;
+  background: #f0f9ff;
+}
+.light .chip.absent {
+  color: #b45309;
+  background: transparent;
+  border: 1px dashed #b45309;
+}
+.light .pill {
+  color: #374151;
+  border-color: #94a3b8;
+}
+.light .pill.on {
+  color: #fff;
+}
+.light .hit .who {
+  color: #0f172a;
 }
 .empty {
   color: #64748b;

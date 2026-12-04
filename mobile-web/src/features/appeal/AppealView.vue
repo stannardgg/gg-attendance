@@ -14,10 +14,12 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'vant'
 import { api, ApiError, messageOf } from '@/shared/api/client'
+import { useSafeBack } from '@/shared/utils/nav'
 import type { Appeal, MobileAttendance } from '@/shared/api/types'
 
 const route = useRoute()
 const router = useRouter()
+const safeBack = useSafeBack('/records')
 const sid = Number(route.params.sid)
 /**
  * 路径参数必须是正整数。`/appeal/null`、`/appeal/undefined` 这类链接
@@ -78,6 +80,37 @@ const emptyText = computed(() => {
       : '这条记录现在不能申诉'
   }
   return '这条记录现在不能申诉'
+})
+
+const replyText = computed(() => myAppeal.value?.reply ?? attendance.value?.appealReply ?? '')
+const reasonText = computed(() => myAppeal.value?.reason ?? attendance.value?.appealReason ?? '')
+
+/**
+ * 进度时间线：已提交 → 教师审核 → 处理结果。
+ * PENDING 停在「教师审核」；APPROVED / REJECTED 走到「处理结果」；WITHDRAWN 视为到此为止。
+ */
+const stepActive = computed(() => {
+  switch (appealStatus.value) {
+    case 'PENDING':
+      return 1
+    case 'APPROVED':
+    case 'REJECTED':
+      return 2
+    default:
+      return 0
+  }
+})
+const resultStepText = computed(() => {
+  switch (appealStatus.value) {
+    case 'APPROVED':
+      return '已通过'
+    case 'REJECTED':
+      return '已驳回'
+    case 'WITHDRAWN':
+      return '已撤回'
+    default:
+      return '处理结果'
+  }
 })
 
 const statusText: Record<string, string> = {
@@ -154,8 +187,9 @@ onMounted(load)
 </script>
 
 <template>
+  <div>
+    <van-nav-bar title="考勤申诉" left-arrow fixed placeholder safe-area-inset-top @click-left="safeBack" />
   <div class="page">
-    <van-nav-bar title="提交申诉" left-arrow @click-left="router.back()" />
 
     <van-loading v-if="loading" class="center" style="height: 40vh" />
 
@@ -191,8 +225,16 @@ onMounted(load)
       <template v-if="hasOpenAppeal">
         <van-cell-group inset>
           <van-cell title="申诉状态" :value="statusText[appealStatus] || appealStatus" />
-          <van-cell v-if="myAppeal?.reason" title="我的说明" :label="myAppeal.reason" />
+          <van-cell v-if="reasonText" title="我的说明" :label="reasonText" />
+          <van-cell v-if="replyText" title="教师批复" :label="replyText" />
         </van-cell-group>
+        <div class="steps">
+          <van-steps :active="stepActive" active-color="#07c160">
+            <van-step>已提交</van-step>
+            <van-step>教师审核</van-step>
+            <van-step>{{ resultStepText }}</van-step>
+          </van-steps>
+        </div>
         <div v-if="appealStatus === 'PENDING'" style="margin: 16px">
           <van-button round block plain type="danger" :loading="submitting" @click="withdraw">
             撤回申诉
@@ -204,9 +246,9 @@ onMounted(load)
         <p
           v-if="appealStatus === 'REJECTED'"
           class="muted"
-          style="margin: 0 6px 10px; color: #ee0a24"
+          style="margin: 0 6px 10px; color: var(--gg-danger)"
         >
-          上次申诉已被驳回，补充说明后可以重新提交。
+          上次申诉已被驳回<template v-if="replyText">（教师批复：{{ replyText }}）</template>，补充说明后可以重新提交。
         </p>
         <van-cell-group inset>
           <van-field
@@ -232,4 +274,14 @@ onMounted(load)
       <van-empty v-else :description="emptyText" />
     </template>
   </div>
+  </div>
 </template>
+
+<style scoped>
+.steps {
+  margin: 12px 0;
+  background: #fff;
+  border-radius: 12px;
+  overflow: hidden;
+}
+</style>

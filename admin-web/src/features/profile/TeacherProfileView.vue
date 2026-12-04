@@ -14,6 +14,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, messageOf } from '@/shared/api/client'
 import { auth } from '@/shared/store/auth'
 import type { ProfileRequestRow, TeacherRow } from '@/shared/api/types'
+import FieldDiff from '@/shared/components/FieldDiff.vue'
+import { diffOfProfileRequest } from '@/shared/utils/profileDiff'
 
 const loading = ref(false)
 const profile = ref<TeacherRow | null>(null)
@@ -175,34 +177,6 @@ async function withdraw(row: ProfileRequestRow) {
 
 /* ---------------- 展示辅助 ---------------- */
 
-interface DiffLine {
-  label: string
-  from: string
-  to: string
-}
-
-function diffOf(row: ProfileRequestRow): DiffLine[] {
-  const lines: DiffLine[] = []
-  const shown = (v?: string | null) => (v === null || v === undefined || v === '' ? '—' : v)
-  const target = (v?: string | null) => (v === '' ? '（清空）' : (v ?? ''))
-  if (row.newUsername !== null && row.newUsername !== undefined) {
-    lines.push({ label: '用户名', from: shown(row.oldUsername), to: target(row.newUsername) })
-  }
-  if (row.newName !== null && row.newName !== undefined) {
-    lines.push({ label: '姓名', from: shown(row.oldName), to: target(row.newName) })
-  }
-  if (row.newDepartment !== null && row.newDepartment !== undefined) {
-    lines.push({ label: '院系', from: shown(row.oldDepartment), to: target(row.newDepartment) })
-  }
-  if (row.newTitle !== null && row.newTitle !== undefined) {
-    lines.push({ label: '职称', from: shown(row.oldTitle), to: target(row.newTitle) })
-  }
-  if (row.passwordChange) {
-    lines.push({ label: '登录密码', from: '••••••', to: '（申请重置）' })
-  }
-  return lines
-}
-
 function shortTime(value?: string): string {
   return (value || '').replace('T', ' ').slice(0, 16)
 }
@@ -242,12 +216,7 @@ onMounted(async () => {
       <el-table :data="rows">
         <el-table-column label="申请变更" min-width="260">
           <template #default="{ row }">
-            <div v-for="line in diffOf(row)" :key="line.label" class="diff">
-              <span class="diff-label">{{ line.label }}</span>
-              <span class="diff-from">{{ line.from }}</span>
-              <span class="diff-arrow">→</span>
-              <span class="diff-to">{{ line.to }}</span>
-            </div>
+            <FieldDiff :lines="diffOfProfileRequest(row)" />
           </template>
         </el-table-column>
         <el-table-column prop="reason" label="说明" min-width="140">
@@ -345,27 +314,5 @@ onMounted(async () => {
   font-size: 14px;
   font-weight: 600;
   margin-bottom: 10px;
-}
-.diff {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  font-size: 13px;
-  line-height: 1.7;
-}
-.diff-label {
-  color: #909399;
-  min-width: 42px;
-}
-.diff-from {
-  color: #909399;
-  text-decoration: line-through;
-}
-.diff-arrow {
-  color: #c0c4cc;
-}
-.diff-to {
-  color: #1f2d3d;
-  font-weight: 500;
 }
 </style>

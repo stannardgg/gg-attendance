@@ -7,14 +7,12 @@
  * iframe 被安全头拦时降级为新标签页（§11.1）。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, messageOf } from '@/shared/api/client'
 import { currentPosition, GeoError, geoMessage, type GeoFix } from '@/shared/utils/geolocation'
 import type { AgentCode } from '@/shared/api/types'
 
 const agentUrl = ref('')
-const expiresAt = ref('')
-const left = ref(0)
 const loaded = ref(false)
 const blocked = ref(false)
 const connecting = ref(false)
@@ -22,7 +20,6 @@ const connecting = ref(false)
 // Streamlit 自己拿不到 GPS，只能在打开它之前由管理端采集，随发码请求提交。
 const geo = ref<GeoFix | null>(null)
 const geoError = ref('')
-let ticker: number | undefined
 let watchdog: number | undefined
 
 const src = computed(() => agentUrl.value)
@@ -48,30 +45,33 @@ async function captureFix(): Promise<GeoFix | null> {
   }
 }
 
+/** 先定位再换一枚新的一次性 code，返回可直接加载的助手 URL。 */
+async function issueUrl(question?: string): Promise<string> {
+  // 先定位再换 code：code 只有 60 秒，等 GPS 回来再申请才不会在慢设备上过期
+  const fix = await captureFix()
+  // 定位随发码请求提交，由服务端随 code 暂存、换票时交回 Streamlit。
+  // 不拼进 URL：nginx 的 access_log 会原样记录 query string。
+  const data = await api.post<AgentCode>('/api/v1/agent/session', fix ? {
+    location: {
+      lat: fix.lat,
+      lng: fix.lng,
+      accuracyM: fix.accuracyM,
+      coordSystem: fix.coordSystem
+    }
+  } : undefined)
+  // 服务端给的是 /agent/?code=...，追加 q 让 Streamlit 直接把这句话发出去
+  const url = new URL(data.agentUrl, location.origin)
+  if (question) url.searchParams.set('q', question)
+  return url.toString()
+}
+
 async function connect(question?: string) {
   connecting.value = true
   loaded.value = false
   blocked.value = false
   window.clearTimeout(watchdog)
   try {
-    // 先定位再换 code：code 只有 60 秒，等 GPS 回来再申请才不会在慢设备上过期
-    const fix = await captureFix()
-    // 定位随发码请求提交，由服务端随 code 暂存、换票时交回 Streamlit。
-    // 不拼进 URL：nginx 的 access_log 会原样记录 query string。
-    const data = await api.post<AgentCode>('/api/v1/agent/session', fix ? {
-      location: {
-        lat: fix.lat,
-        lng: fix.lng,
-        accuracyM: fix.accuracyM,
-        coordSystem: fix.coordSystem
-      }
-    } : undefined)
-    expiresAt.value = data.expiresAt
-    // 服务端给的是 /agent/?code=...，追加 q 让 Streamlit 直接把这句话发出去
-    const url = new URL(data.agentUrl, location.origin)
-    if (question) url.searchParams.set('q', question)
-    agentUrl.value = url.toString()
-    tick()
+    agentUrl.value = await issueUrl(question)
     // 8 秒还没 onload，基本可以判定被 X-Frame-Options / CSP 拦了
     watchdog = window.setTimeout(() => {
       if (!loaded.value) blocked.value = true
@@ -83,31 +83,48 @@ async function connect(question?: string) {
   }
 }
 
-function tick() {
-  if (!expiresAt.value) {
-    left.value = 0
-    return
+/**
+ * 新标签页必须现换一枚 code：iframe 加载时已经把 agentUrl 里的单次 code 消费掉了，
+ * 直接复用同一个 URL 在新标签页必报令牌失效。
+ * 为避开弹窗拦截器，先同步打开空白页（仍处于点击手势内），拿到新 URL 后再跳转。
+ */
+async function openNewTab() {
+  const win = window.open('about:blank', '_blank')
+  try {
+    const url = await issueUrl()
+    if (win) {
+      win.opener = null
+      win.location.href = url
+    } else {
+      ElMessage.warning('浏览器拦截了新标签页，请允许本站弹出窗口后重试')
+    }
+  } catch (err) {
+    win?.close()
+    ElMessage.error(messageOf(err))
   }
-  left.value = Math.max(0, Math.round((new Date(expiresAt.value).getTime() - Date.now()) / 1000))
-}
-
-function openNewTab() {
-  if (agentUrl.value) window.open(agentUrl.value, '_blank', 'noopener')
-  else connect()
 }
 
 async function ask(q: string) {
-  // 每次快捷问句都换一个新 code：旧 code 已被上一次加载消费掉了
+  // 快捷问句要换新 code 重载 iframe，会清空已有对话：已加载过会话时先确认
+  if (loaded.value) {
+    try {
+      await ElMessageBox.confirm('发送快捷问句会重新开启对话，当前对话记录将被清空。是否继续？', '重新开始对话', {
+        type: 'warning',
+        confirmButtonText: '继续',
+        cancelButtonText: '取消'
+      })
+    } catch {
+      return
+    }
+  }
   await connect(q)
 }
 
 onMounted(() => {
   connect()
-  ticker = window.setInterval(tick, 1000)
 })
 
 onBeforeUnmount(() => {
-  window.clearInterval(ticker)
   window.clearTimeout(watchdog)
 })
 </script>
@@ -121,7 +138,8 @@ onBeforeUnmount(() => {
           定位已就绪{{ geo.accuracyM != null ? ` ±${geo.accuracyM}m` : '' }}
         </el-tag>
         <el-tag v-else-if="geoError" size="small" type="warning" effect="plain">无定位</el-tag>
-        <span class="ttl">凭证 {{ left }}s</span>
+        <el-tag v-if="loaded" size="small" type="success" effect="plain">已连接 · 会话有效</el-tag>
+        <el-tag v-else-if="connecting || agentUrl" size="small" type="info" effect="plain">连接中…</el-tag>
         <el-button size="small" :loading="connecting" @click="connect()">重新连接</el-button>
         <el-button size="small" @click="openNewTab">新标签页打开</el-button>
       </div>
@@ -150,7 +168,7 @@ onBeforeUnmount(() => {
       >
         {{ q }}
       </el-tag>
-      <span class="hint">点一下会重连并直接发问，不需要模型也能跑通只读查询。</span>
+      <span class="hint">点一下会重新开启对话并直接发问，不需要模型也能跑通只读查询。</span>
     </div>
 
     <el-alert
@@ -189,11 +207,6 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-}
-.ttl {
-  font-size: 12px;
-  color: #909399;
-  font-variant-numeric: tabular-nums;
 }
 .quick {
   display: flex;

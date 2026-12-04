@@ -5,29 +5,20 @@ import { showConfirmDialog, showToast } from 'vant'
 import { api, messageOf } from '@/shared/api/client'
 import { auth, logout, refreshFaceStatus } from '@/shared/store/auth'
 import { fmtTime } from '@/shared/utils'
-import type { MobileAttendance, StudentProfileRequest } from '@/shared/api/types'
+import AttendanceStatsCard from '@/features/records/AttendanceStatsCard.vue'
+import type { StudentProfileRequest } from '@/shared/api/types'
 
 const router = useRouter()
-const items = ref<MobileAttendance[]>([])
-const total = ref(0)
-const page = ref(1)
-const loading = ref(false)
-const filter = ref('')
-
-const statusLabel: Record<string, string> = {
-  PRESENT: '已签到',
-  LATE: '迟到',
-  ABSENT: '缺勤',
-  LEAVE: '请假',
-  EXEMPT: '免签'
-}
-const statusColor: Record<string, string> = {
-  PRESENT: '#07c160',
-  LATE: '#ff976a',
-  ABSENT: '#ee0a24',
-  LEAVE: '#1989fa',
-  EXEMPT: '#969799'
-}
+const faceTagType = computed<'success' | 'warning' | 'danger'>(() => {
+  switch (auth.faceStatus?.status) {
+    case 'ACTIVE':
+      return 'success'
+    case 'REJECTED':
+      return 'danger'
+    default:
+      return 'warning'
+  }
+})
 
 const faceLabel = computed(() => {
   switch (auth.faceStatus?.status) {
@@ -42,30 +33,12 @@ const faceLabel = computed(() => {
   }
 })
 
-async function load(reset = false) {
-  if (reset) page.value = 1
-  loading.value = true
-  try {
-    const data = await api.get<{ items: MobileAttendance[]; total: number }>(
-      '/api/v1/mobile/attendance/history',
-      { page: page.value, size: 20, status: filter.value }
-    )
-    items.value = reset ? data.items ?? [] : [...items.value, ...(data.items ?? [])]
-    total.value = data.total ?? 0
-  } catch (err) {
-    showToast(messageOf(err))
-  } finally {
-    loading.value = false
-  }
-}
-
-function loadMore() {
-  if (items.value.length >= total.value) return
-  page.value += 1
-  load()
-}
-
 async function onLogout() {
+  try {
+    await showConfirmDialog({ title: '退出登录', message: '确定要退出当前账号吗？' })
+  } catch {
+    return
+  }
   await logout()
   router.replace('/login')
 }
@@ -177,8 +150,17 @@ async function withdrawPw() {
   }
 }
 
+/** 密码输入框的显隐小眼睛：三个密码框共用一个开关 */
+const showPw = ref(false)
+const statsCard = ref<InstanceType<typeof AttendanceStatsCard> | null>(null)
+
+const refreshing = ref(false)
+async function onRefresh() {
+  await Promise.all([refreshFaceStatus(), loadPwRequests(), statsCard.value?.reload()])
+  refreshing.value = false
+}
+
 onMounted(() => {
-  load(true)
   refreshFaceStatus()
   loadPwRequests()
 })
@@ -186,12 +168,12 @@ onMounted(() => {
 
 <template>
   <div class="page">
+    <van-pull-refresh v-model="refreshing" @refresh="onRefresh">
+    <AttendanceStatsCard ref="statsCard" clickable @click="router.push('/records')" />
     <van-cell-group inset style="margin-bottom: 12px">
       <van-cell :title="auth.profile?.name || '同学'" :label="auth.profile?.className || ''">
         <template #value>
-          <van-tag plain :type="auth.faceStatus?.status === 'ACTIVE' ? 'success' : 'warning'">
-            人脸 {{ faceLabel }}
-          </van-tag>
+          <van-tag plain :type="faceTagType">人脸 {{ faceLabel }}</van-tag>
         </template>
       </van-cell>
       <van-cell
@@ -219,63 +201,19 @@ onMounted(() => {
       </van-cell>
     </van-cell-group>
 
-    <div class="head">
-      <span class="title">签到历史（{{ total }}）</span>
-      <van-dropdown-menu>
-        <van-dropdown-item
-          v-model="filter"
-          :options="[
-            { text: '全部', value: '' },
-            { text: '已签到', value: 'PRESENT' },
-            { text: '迟到', value: 'LATE' },
-            { text: '缺勤', value: 'ABSENT' }
-          ]"
-          @change="load(true)"
-        />
-      </van-dropdown-menu>
-    </div>
-
-    <van-empty v-if="!items.length && !loading" description="还没有签到记录" />
-
-    <van-cell-group v-for="(it, i) in items" :key="`${it.sessionId}-${i}`" inset class="card-gap">
-      <van-cell :title="it.className" :label="it.courseName">
-        <template #value>
-          <span :style="{ color: it.status ? statusColor[it.status] : '#969799', fontSize: '13px' }">
-            {{ it.status ? statusLabel[it.status] : '未签到' }}
-          </span>
-        </template>
-      </van-cell>
-      <van-cell>
-        <template #title>
-          <span class="muted">{{ fmtTime(it.checkinAt) }}</span>
-        </template>
-        <template #value>
-          <van-button
-            v-if="it.canAppeal && !it.appealId"
-            size="mini"
-            plain
-            type="primary"
-            @click="router.push(`/appeal/${it.sessionId}`)"
-          >
-            申诉
-          </van-button>
-          <van-tag v-else-if="it.appealId" size="medium" plain type="warning">
-            {{ it.appealStatus === 'PENDING' ? '申诉中' : it.appealStatus === 'APPROVED' ? '申诉通过' : '已驳回' }}
-          </van-tag>
-        </template>
-      </van-cell>
-    </van-cell-group>
-
-    <div v-if="items.length < total" style="margin: 12px 0">
-      <van-button block plain :loading="loading" @click="loadMore">加载更多</van-button>
-    </div>
-
     <div style="margin: 20px 0 30px">
       <van-button round block plain type="danger" @click="onLogout">退出登录</van-button>
     </div>
+    </van-pull-refresh>
 
     <!-- 修改密码：提交申请 → 管理员审核 → 通过后旧密码与旧会话立即失效 -->
-    <van-popup v-model:show="pwOpen" round position="bottom" style="padding: 20px 16px; max-height: 80%">
+    <van-popup
+      v-model:show="pwOpen"
+      round
+      position="bottom"
+      safe-area-inset-bottom
+      style="padding: 20px 16px; max-height: 80%"
+    >
       <div class="pw-title">修改密码</div>
       <van-notice-bar
         v-if="pendingPw"
@@ -288,21 +226,30 @@ onMounted(() => {
       <van-cell-group inset>
         <van-field
           v-model="pwForm.current"
-          type="password"
+          :type="showPw ? 'text' : 'password'"
+          :right-icon="showPw ? 'eye-o' : 'closed-eye'"
+          autocomplete="current-password"
+          @click-right-icon="showPw = !showPw"
           label="当前密码"
           placeholder="用于确认本人操作"
           maxlength="64"
         />
         <van-field
           v-model="pwForm.next"
-          type="password"
+          :type="showPw ? 'text' : 'password'"
+          :right-icon="showPw ? 'eye-o' : 'closed-eye'"
+          autocomplete="new-password"
+          @click-right-icon="showPw = !showPw"
           label="新密码"
           placeholder="至少 8 位，含字母与数字"
           maxlength="64"
         />
         <van-field
           v-model="pwForm.confirm"
-          type="password"
+          :type="showPw ? 'text' : 'password'"
+          :right-icon="showPw ? 'eye-o' : 'closed-eye'"
+          autocomplete="new-password"
+          @click-right-icon="showPw = !showPw"
           label="确认新密码"
           maxlength="64"
         />
@@ -332,7 +279,7 @@ onMounted(() => {
           <span class="pw-time">{{ fmtTime(r.createdAt) }}</span>
           <span
             class="pw-status"
-            :style="{ color: r.status === 'APPROVED' ? '#07c160' : r.status === 'REJECTED' ? '#ee0a24' : '#969799' }"
+            :style="{ color: r.status === 'APPROVED' ? 'var(--gg-success)' : r.status === 'REJECTED' ? 'var(--gg-danger)' : 'var(--gg-muted)' }"
           >
             {{ pwStatusLabel[r.status] || r.status }}
           </span>
@@ -344,15 +291,8 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin: 0 4px 8px;
-}
-.title {
-  font-size: 13px;
-  color: #969799;
+:deep(.van-pull-refresh) {
+  min-height: calc(100vh - 140px);
 }
 .pw-title {
   font-size: 16px;

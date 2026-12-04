@@ -128,25 +128,50 @@ paths:
               schema: { $ref: '#/components/schemas/CheckinAttemptResp' }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
+  /internal/sessions/{id}/expected-ids:
+    get:
+      tags: [face-internal]
+      summary: 会话应到学生 ID 快照（CR-031）
+      description: 返回 session_expected 冻结的学生 ID 列表，供 Python 将 1:N 检索收敛到本场应到子集。
+      operationId: internalSessionExpectedIds
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 应到学生 ID 列表
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /internal/face/vectors:
     get:
       tags: [face-internal]
-      summary: 人脸向量快照（全量，CR-002）
+      summary: 人脸向量快照（全量，支持 ETag/304 与阈值下发，CR-002 / CR-031）
       description: |
-        供 Python 的 1:N 索引刷新（CR-002，2026-11-19 批准）。
+        供 Python 的 1:N 索引刷新（CR-002，2026-11-19 批准；CR-031 增补条件请求与阈值下发）。
 
         - 只返回「学生状态为 ACTIVE」的向量；学生被删除/归档后，下一次拉取自然消失；
-        - `vector` 是 float32 小端序、已 L2 归一化的 base64（512 维 = 2048 字节 → 约 2732 字符）；
-        - 1000 名学生约 1MB，Python 每 60 秒拉一次做**全量替换**；
-        - 评审时的「增量游标 + 删除通知」简化成了全量快照：删除传播由下一次替换天然覆盖，
-          快照还有自愈性（Python 侧状态漂移会自动修正）。流量（1MB/分钟）不构成问题。
+        - 支持 `If-None-Match` / `ETag`，数据与阈值未变化时返回 `304 Not Modified`；
+        - 响应附带 `thresholds`（`passThreshold` / `marginThreshold` / `multiFaceMinPx`），来自 `sys_config`。
       operationId: internalFaceVectors
+      parameters:
+        - name: If-None-Match
+          in: header
+          required: false
+          schema: { type: string }
       responses:
         '200':
           description: 当前生效的向量快照
+          headers:
+            ETag:
+              schema: { type: string }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/VectorSnapshot' }
+        '304':
+          description: 数据与阈值均未变更
         '401': { $ref: '#/components/responses/Unauthorized' }
 
   /internal/agent/tools/catalog:
@@ -316,6 +341,13 @@ components:
         serverTime:
           type: string
           format: date-time
+        thresholds:
+          type: object
+          description: 由 sys_config 下发的比对与检测阈值（CR-031）
+          properties:
+            passThreshold: { type: number, format: float }
+            marginThreshold: { type: number, format: float }
+            multiFaceMinPx: { type: integer }
         vectors:
           type: array
           items: { $ref: '#/components/schemas/FaceVectorItem' }

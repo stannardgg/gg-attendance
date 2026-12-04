@@ -93,7 +93,7 @@ export function geoMessage(reason: GeoFailReason): string {
     case 'insecure':
       return '当前页面不是 HTTPS，浏览器禁止定位，请联系管理员'
     case 'denied':
-      return '定位权限被拒绝，请在浏览器设置里允许本站获取位置'
+      return '浏览器定位权限已关闭：请点击地址栏左侧的锁形图标，把「位置」改为允许，然后点「重新定位」'
     case 'timeout':
       return '定位超时，请到窗边或室外后重试'
     default:

@@ -4,11 +4,13 @@ import com.fa.auth.security.TokenBlacklist;
 import com.fa.checkin.app.LiveBroadcaster;
 import com.fa.common.security.JwtUtil;
 import com.fa.common.security.TokenPayload;
+import com.fa.infra.config.RedisTopicListener;
 import io.jsonwebtoken.JwtException;
 import java.net.URI;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
@@ -108,5 +110,10 @@ public class LiveWsConfig implements WebSocketConfigurer {
     /** 供其他组件查询/使用（避免再注入一个 Map）。 */
     public Map<String, Object> info() {
         return Map.of("pattern", PATTERN);
+    }
+
+    @Bean
+    public RedisTopicListener checkinLiveRedisListener() {
+        return new RedisTopicListener(LiveBroadcaster.CHANNEL, broadcaster::deliverLocal);
     }
 }

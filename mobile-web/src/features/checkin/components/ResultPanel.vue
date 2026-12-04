@@ -1,8 +1,10 @@
 <script setup lang="ts">
 /**
  * 结果面板。
- * 失败必须给"下一步"：是重试还是申诉，不能只写"签到失败"（§7.3）。
- * 门禁明细默认折叠 —— 学生不需要看阈值，但老师问「为什么失败」时要能翻出来。
+ * - 成功区分「按时签到（翠绿）」与「迟到（琥珀橙）」，统一全站色彩语义；
+ * - 失败必须给"下一步"：是重试还是申诉，不能只写"签到失败"（§7.3）；
+ * - 收敛面向工程的浮点阈值与基线降级字样，门禁明细仅展示可读结论；
+ * - 冷却秒数 backoffLeft 与服务端权威 retryLeft 直接体现在按钮文案与禁用态上。
  */
 import { computed, ref, watch } from 'vue'
 import { GATE_ADVICE, GATE_LABEL } from '@/shared/api/errors'
@@ -22,11 +24,14 @@ const props = defineProps<{
   retryLeft?: number | null
   /** start 阶段就被 FA-3005 拒（旧票据偷跑）时置 true，与 retryLeft 二选一或同时生效 */
   retryBlocked?: boolean
+  /** 失败退避剩余秒数；>0 时按钮置灰并实时倒数 */
+  backoffLeft?: number
 }>()
 
 const emit = defineEmits<{ (e: 'retry'): void; (e: 'appeal'): void }>()
 
 const passed = computed(() => !!props.finish?.passed)
+const isLate = computed(() => passed.value && props.finish?.status === 'LATE')
 const gateKey = computed(() => props.gate ?? props.finish?.rejectGate ?? '')
 const gateTitle = computed(() => (gateKey.value ? GATE_LABEL[gateKey.value] || '签到未通过' : '签到未通过'))
 const advice = computed(() =>
@@ -44,6 +49,17 @@ const canRetry = computed(
     !(props.retryLeft != null && props.retryLeft <= 0)
 )
 
+const cooling = computed(() => (props.backoffLeft ?? 0) > 0)
+const remainChances = computed(() => {
+  if (props.retryLeft != null && props.retryLeft > 0) return props.retryLeft
+  return Math.max(1, 3 - props.attempts)
+})
+const retryBtnText = computed(() => {
+  const tail = `剩余 ${remainChances.value} 次机会`
+  if (cooling.value) return `${props.backoffLeft} 秒后可重试（${tail}）`
+  return `再试一次（${tail}）`
+})
+
 /**
  * 成功页的时间以服务端 `checkinAt` 为准（契约 FinishData.checkinAt）。
  * 旧版人脸服务不回这个字段时退回「首次看到成功结果」的本机时间——仅用于展示，
@@ -54,7 +70,6 @@ watch(
   () => props.finish?.passed,
   (ok) => {
     if (!ok) {
-      // 重试会把 finish 置空，不清掉的话下一次成功仍显示上一轮的时间
       localCheckinAt.value = ''
       return
     }
@@ -73,32 +88,37 @@ const checkinAtText = computed(() => {
 
 function formatTime(d: Date): string {
   const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} `
-    + `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+  return (
+    `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ` +
+    `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+  )
 }
 
+/** 面向学生与任课老师的核验环节结论（不展示无参考系数的原始浮点分） */
 const gateRows = computed(() => {
   const g = props.finish?.gates
   if (!g) return []
-  const rows: { label: string; value: string; ok: boolean }[] = []
+  const rows: { label: string; detail: string; ok: boolean }[] = []
   if (g.liveness) {
     rows.push({
-      label: '活体检测',
-      value: g.liveness.value != null ? g.liveness.value.toFixed(3) : '—',
+      label: '真人活体核验',
+      detail: g.liveness.passed ? '通过' : '未达标',
       ok: g.liveness.passed
     })
   }
   if (g.identity) {
     rows.push({
-      label: '身份一致性',
-      value: g.identity.value != null ? g.identity.value.toFixed(3) : '—',
+      label: '本人身份比对',
+      detail: g.identity.passed ? '通过' : '未达标',
       ok: g.identity.passed
     })
   }
   if (g.actionCount) {
+    const det = g.actionCount.detected ?? 0
+    const req = g.actionCount.required ?? 0
     rows.push({
-      label: '动作次数',
-      value: `${g.actionCount.detected ?? '—'} / ${g.actionCount.required ?? '—'}`,
+      label: '配合动作完成度',
+      detail: req ? `${det} / ${req} 次` : g.actionCount.passed ? '通过' : '未完成',
       ok: g.actionCount.passed
     })
   }
@@ -109,16 +129,19 @@ const gateRows = computed(() => {
 <template>
   <div class="result">
     <template v-if="passed">
-      <div class="badge ok">✓</div>
-      <h2 class="title">签到成功</h2>
-      <p class="sub">
-        {{ className }} · {{ courseName }}
-      </p>
+      <div class="badge" :class="isLate ? 'warn' : 'ok'">✓</div>
+      <h2 class="title">{{ isLate ? '签到完成（已记迟到）' : '签到成功' }}</h2>
+      <p class="sub">{{ [className, courseName].filter(Boolean).join(' · ') }}</p>
       <van-cell-group inset style="margin-top: 18px; text-align: left">
         <van-cell v-if="studentName" title="姓名" :value="studentName" />
-        <van-cell title="状态" :value="finish?.status === 'LATE' ? '迟到' : '已签到'" />
+        <van-cell title="状态">
+          <template #value>
+            <span :class="isLate ? 'late-mark' : 'ok-mark'">
+              {{ isLate ? '迟到' : '已签到' }}
+            </span>
+          </template>
+        </van-cell>
         <van-cell title="时间" :value="checkinAtText" />
-        <van-cell v-if="finish?.baselineDegraded" title="基线帧" value="已降级（不影响结果）" />
       </van-cell-group>
       <div style="margin-top: 22px">
         <van-button round block type="primary" @click="$router.replace('/')">完成</van-button>
@@ -140,18 +163,25 @@ const gateRows = computed(() => {
       />
 
       <van-collapse v-if="gateRows.length" style="margin-top: 12px; text-align: left">
-        <van-collapse-item title="门禁明细" name="gates">
-          <van-cell v-for="r in gateRows" :key="r.label" :title="r.label" :value="r.value">
-            <template #right-icon>
-              <span :class="r.ok ? 'ok-mark' : 'fail-mark'">{{ r.ok ? '通过' : '未过' }}</span>
+        <van-collapse-item title="查看核验详情" name="gates">
+          <van-cell v-for="r in gateRows" :key="r.label" :title="r.label">
+            <template #value>
+              <span :class="r.ok ? 'ok-mark' : 'fail-mark'">{{ r.detail }}</span>
             </template>
           </van-cell>
         </van-collapse-item>
       </van-collapse>
 
       <div class="actions">
-        <van-button v-if="canRetry" round block type="primary" @click="emit('retry')">
-          再试一次（第 {{ attempts + 1 }} 次）
+        <van-button
+          v-if="canRetry"
+          round
+          block
+          type="primary"
+          :disabled="cooling"
+          @click="emit('retry')"
+        >
+          {{ retryBtnText }}
         </van-button>
         <van-button
           v-if="canAppeal"
@@ -176,8 +206,9 @@ const gateRows = computed(() => {
 
 <style scoped>
 .result {
-  padding: 28px 18px 24px;
+  padding: calc(28px + env(safe-area-inset-top)) 18px calc(24px + env(safe-area-inset-bottom));
   text-align: center;
+  --van-cell-group-inset-padding: 0;
 }
 .badge {
   width: 68px;
@@ -190,10 +221,13 @@ const gateRows = computed(() => {
   color: #fff;
 }
 .badge.ok {
-  background: #07c160;
+  background: var(--gg-success, #07c160);
+}
+.badge.warn {
+  background: var(--gg-warning, #ff976a);
 }
 .badge.fail {
-  background: #ee0a24;
+  background: var(--gg-danger, #ee0a24);
 }
 .title {
   font-size: 21px;
@@ -209,11 +243,17 @@ const gateRows = computed(() => {
   margin-top: 22px;
 }
 .ok-mark {
-  color: #07c160;
+  color: var(--gg-success, #07c160);
   font-size: 13px;
+  font-weight: 600;
+}
+.late-mark {
+  color: var(--gg-warning, #ff976a);
+  font-size: 13px;
+  font-weight: 600;
 }
 .fail-mark {
-  color: #ee0a24;
+  color: var(--gg-danger, #ee0a24);
   font-size: 13px;
 }
 </style>

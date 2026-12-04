@@ -70,6 +70,8 @@ async function submit() {
 }
 .card {
   width: 360px;
+  max-width: calc(100vw - 32px);
+  box-sizing: border-box;
   background: #fff;
   border-radius: 12px;
   padding: 28px 28px 20px;

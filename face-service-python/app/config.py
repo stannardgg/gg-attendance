@@ -57,6 +57,18 @@ class ModelConfig:
     liveness_live_index: int = 1          # ★ 3 类输出 [打印, 真人, 翻拍]，真人固定索引 1
     liveness_input_scale: float = 255.0   # ★ 该 ONNX 导出存在 255 倍标定偏移，必须喂 [0,255]
 
+    # ONNX Runtime 执行器与线程配置（CR-031）：
+    # 1) providers 按优先级依次尝试，过滤本机可用列表后至少保底 CPUExecutionProvider，
+    #    换装 onnxruntime-gpu / openvino 即自动启用加速，无需改代码；
+    # 2) intra_threads=0 表示按「CPU 核数 / FACE_WORKERS」自动均分（上限 4），
+    #    消除多 worker 下每个进程默认开满全核 OpenMP 线程导致的 4×N 核争抢。
+    ort_providers: tuple[str, ...] = field(default_factory=lambda: tuple(
+        p.strip() for p in _get("ORT_PROVIDERS", "CUDAExecutionProvider,CPUExecutionProvider").split(",")
+        if p.strip()
+    ))
+    ort_intra_threads: int = field(default_factory=lambda: _get_int("ORT_INTRA_THREADS", 0))
+    ort_inter_threads: int = field(default_factory=lambda: _get_int("ORT_INTER_THREADS", 1))
+
 
 @dataclass
 class FaceQualityConfig:

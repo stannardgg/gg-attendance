@@ -199,6 +199,12 @@ onMounted(() => {
   load()
   loadTeachers()
 })
+
+/** 任何筛选条件 / 每页条数变化都回到第 1 页，否则在后几页改筛选会看到空表 */
+function search() {
+  page.value = 1
+  return load()
+}
 </script>
 
 <template>
@@ -210,10 +216,10 @@ onMounted(() => {
 
     <el-card shadow="never">
       <div class="filters">
-        <el-input v-model="query.keyword" placeholder="名称 / 班级码" clearable style="width: 200px" @keyup.enter="load" />
+        <el-input v-model="query.keyword" placeholder="名称 / 班级码" clearable style="width: 200px" @keyup.enter="search" />
         <el-input v-model="query.grade" placeholder="年级" clearable style="width: 120px" />
-        <el-switch v-model="query.showArchived" active-text="显示已归档" @change="load" />
-        <el-button @click="load">查询</el-button>
+        <el-switch v-model="query.showArchived" active-text="显示已归档" @change="search" />
+        <el-button @click="search">查询</el-button>
         <span class="hint">班级与课程是两个独立主数据，本页不含任何课程字段。</span>
       </div>
 
@@ -254,11 +260,13 @@ onMounted(() => {
 
       <el-pagination
         v-model:current-page="page"
-        :page-size="size"
+        v-model:page-size="size"
+        :page-sizes="[10, 20, 50, 100]"
         :total="total"
-        layout="total, prev, pager, next"
+        layout="total, sizes, prev, pager, next"
         style="margin-top: 12px; justify-content: flex-end"
         @current-change="load"
+        @size-change="search"
       />
     </el-card>
 

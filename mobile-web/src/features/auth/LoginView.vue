@@ -5,11 +5,13 @@ import { showToast } from 'vant'
 import { login, logout, auth } from '@/shared/store/auth'
 import { ApiError } from '@/shared/api/client'
 import { isWeChat } from '@/shared/utils'
+import { safePath } from '@/shared/utils/nav'
 
 const router = useRouter()
 const route = useRoute()
 const studentNo = ref('')
 const password = ref('')
+const showPw = ref(false)
 const loading = ref(false)
 const wechat = isWeChat()
 
@@ -26,7 +28,7 @@ async function submit() {
       showToast('移动端仅限学生使用，请用学号登录')
       return
     }
-    const redirect = (route.query.redirect as string) || '/'
+    const redirect = safePath(route.query.redirect, '/')
     router.replace(redirect)
   } catch (err) {
     // §7.3：错误提示不暴露账号是否存在，1001 一律同一句话
@@ -68,11 +70,13 @@ async function submit() {
         />
         <van-field
           v-model="password"
-          type="password"
+          :type="showPw ? 'text' : 'password'"
+          :right-icon="showPw ? 'eye-o' : 'closed-eye'"
           name="password"
           label="密码"
           placeholder="请输入密码"
           autocomplete="current-password"
+          @click-right-icon="showPw = !showPw"
         />
       </van-cell-group>
       <div style="margin: 20px 16px">
