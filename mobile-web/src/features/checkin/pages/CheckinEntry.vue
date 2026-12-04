@@ -13,13 +13,16 @@ import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'vant'
 import { api, ApiError, messageOf } from '@/shared/api/client'
 import { refreshFaceStatus } from '@/shared/store/auth'
-import { mmss } from '@/shared/utils'
+import { useSafeBack } from '@/shared/utils/nav'
 import type { ActiveSession, JoinData } from '@/shared/api/types'
 import { setJoin } from '../store'
-import { currentPosition } from '../composables/useGeolocation'
+import { currentPosition, GeoError, geoMessage, type GeoFix } from '../composables/useGeolocation'
+import ActiveSessionCard from '../components/ActiveSessionCard.vue'
+import { canEnterSession } from '../sessionGuard'
 
 const route = useRoute()
 const router = useRouter()
+const safeBack = useSafeBack()
 
 const sid = ref(Number(route.query.sid))
 const loading = ref(true)
@@ -28,6 +31,9 @@ const failCode = ref('')
 const failText = ref('')
 const failedSid = ref(0)
 const sessions = ref<ActiveSession[]>([])
+/** 最近一次定位结果：成功带精度，失败带可执行的下一步，页面上显式展示而不是笼统报 FA-3010 */
+const geoFix = ref<GeoFix | null>(null)
+const geoErr = ref('')
 
 const hasSession = computed(() => Number.isFinite(sid.value) && sid.value > 0)
 
@@ -45,9 +51,15 @@ async function join(target = sid.value) {
   try {
     // CR-030：先取一次定位再换票。取不到也照常请求 —— 本场是否强制位置
     // 由服务端按会话配置决定（必填时返回 FA-3010），客户端不替服务端做判断。
+    geoFix.value = null
+    geoErr.value = ''
     const fix = await currentPosition({ timeoutMs: 8000 })
-      .catch(() => null)
+      .catch((e: unknown) => {
+        geoErr.value = e instanceof GeoError ? geoMessage(e.reason) : geoMessage('unavailable')
+        return null
+      })
       .finally(() => { locating.value = false })
+    geoFix.value = fix
     // 无请求体时后端按「未提供位置」处理；有定位才带 location
     const data = await api.post<JoinData>(
       `/api/v1/mobile/sessions/${target}/join`,
@@ -82,42 +94,33 @@ async function loadSessions() {
 }
 
 function enter(s: ActiveSession) {
-  // 已提交待处理申诉：本场不可再参与。后端 join 也会以 FA-5001 拒绝，
-  // 前端先拦一道只是省掉一次往返，并把「为什么点不动」当场说清楚。
-  if (s.appealStatus === 'PENDING') {
-    showToast('你已提交本次申诉')
-    return
-  }
-  if (s.myStatus === 'PRESENT' || s.myStatus === 'LATE') {
-    showToast('这场你已经签过了')
-    return
-  }
-  // 识别失败已达上限（CR-023）：join 会以 FA-3005 拒绝，别再送学生进采集页。
-  // 与首页同策略：点这里直接去申诉——锁死之后唯一有意义的动作。
-  // 文案按业主验收口径：「超过三次识别失败，联系管理员」。
-  if ((s.retryLeft ?? 3) <= 0) {
-    showToast({ message: '超过三次识别失败，联系管理员', duration: 2200 })
-    router.push(`/appeal/${s.sessionId}`)
-    return
-  }
+  if (!canEnterSession(s, router)) return
   void join(s.sessionId)
 }
 
-/** 申诉中优先于签到状态，失败达上限次之：标签不能与真实可做的事矛盾 */
-function tagText(s: ActiveSession) {
-  if (s.appealStatus === 'PENDING') return '申诉中'
-  if (s.myStatus === 'PRESENT') return '已签到'
-  if (s.myStatus === 'LATE') return '迟到'
-  if ((s.retryLeft ?? 3) <= 0) return '识别失败'
-  return '待签到'
-}
-
-function tagType(s: ActiveSession): 'primary' | 'success' | 'warning' | 'danger' {
-  if (s.appealStatus === 'PENDING') return 'warning'
-  if (s.myStatus === 'PRESENT' || s.myStatus === 'LATE') return 'success'
-  if ((s.retryLeft ?? 3) <= 0) return 'danger'
-  return 'primary'
-}
+/**
+ * 定位胶囊：只在定位类失败（或拿到了定位）时有意义。
+ * 精度 > 100m（FA-3012）单独提示移步窗边——数值让学生知道离达标还有多远。
+ */
+const geoCapsule = computed<{ type: 'success' | 'warning' | 'danger'; text: string; tip?: string } | null>(() => {
+  if (geoFix.value) {
+    const acc = geoFix.value.accuracyM
+    const accText = acc != null ? ` · 精度 ±${acc}m` : ''
+    if (failCode.value === 'FA-3012' || (acc != null && acc > 100)) {
+      return {
+        type: 'warning',
+        text: `定位精度不足${accText}`,
+        tip: '室内 GPS 偏差大，请移步窗边或室外，等精度数值变小后再点「重新定位」。'
+      }
+    }
+    if (failCode.value === 'FA-3011') {
+      return { type: 'danger', text: `定位成功${accText}，但不在签到范围内`, tip: '请回到教室附近后重新定位。' }
+    }
+    return { type: 'success', text: `定位成功${accText}` }
+  }
+  if (geoErr.value) return { type: 'danger', text: '未获取到位置', tip: geoErr.value }
+  return null
+})
 
 const faceHint = computed(() => {
   if (failCode.value === 'FA-4006') return '你的人脸档案还没通过审核，先完成采集与审核再来签到。'
@@ -154,6 +157,8 @@ function retryWithLocation() {
 </script>
 
 <template>
+  <div>
+    <van-nav-bar title="进入签到" left-arrow fixed placeholder safe-area-inset-top @click-left="safeBack" />
   <div class="page">
     <div v-if="loading" class="center" style="height: 60vh">
       <van-loading size="24">{{ locating ? '正在获取位置…' : '正在进入签到…' }}</van-loading>
@@ -166,6 +171,14 @@ function retryWithLocation() {
         <p class="muted" style="text-align: center; margin: -12px 20px 18px">
           {{ advice[failCode] || '如果反复失败，请联系任课老师。' }}
         </p>
+
+        <div v-if="geoCapsule" class="geo" :class="geoCapsule.type">
+          <van-icon :name="geoCapsule.type === 'success' ? 'location-o' : 'warning-o'" />
+          <div>
+            <div class="geo-text">{{ geoCapsule.text }}</div>
+            <div v-if="geoCapsule.tip" class="geo-tip">{{ geoCapsule.tip }}</div>
+          </div>
+        </div>
 
         <div v-if="faceHint" style="margin: 0 16px 14px">
           <van-button round block type="primary" @click="router.push('/face/enroll')">
@@ -192,28 +205,13 @@ function retryWithLocation() {
         v-if="!sessions.length"
         description="现在没有进行中的签到，等老师发起后再来"
       />
-      <van-cell-group v-for="s in sessions" :key="s.sessionId" inset>
-        <van-cell
-          :title="s.className"
-          :label="`${s.courseName}${s.title ? ' · ' + s.title : ''}`"
-          is-link
-          @click="enter(s)"
-        >
-          <template #value>
-            <div class="right">
-              <span class="clock">{{ mmss(s.remainingSec) }}</span>
-              <van-tag :type="tagType(s)" plain>
-                {{ tagText(s) }}
-              </van-tag>
-            </div>
-          </template>
-        </van-cell>
-      </van-cell-group>
+      <ActiveSessionCard v-for="s in sessions" :key="s.sessionId" :session="s" @select="enter" />
 
       <div style="margin: 22px 16px 0">
         <van-button round block plain type="primary" @click="router.replace('/')">回到首页</van-button>
       </div>
     </template>
+  </div>
   </div>
 </template>
 
@@ -223,14 +221,32 @@ function retryWithLocation() {
   color: #969799;
   margin: 4px 4px 8px;
 }
-.right {
+.geo {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
+  margin: 0 4px 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.5;
 }
-.clock {
-  font-variant-numeric: tabular-nums;
-  color: #1989fa;
-  font-size: 14px;
+.geo.success {
+  background: #e8f8ef;
+  color: #07803f;
+}
+.geo.warning {
+  background: #fff7e6;
+  color: #d46b08;
+}
+.geo.danger {
+  background: #fdecee;
+  color: #c4152a;
+}
+.geo-text {
+  font-weight: 600;
+}
+.geo-tip {
+  margin-top: 2px;
 }
 </style>

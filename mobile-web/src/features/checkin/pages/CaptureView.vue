@@ -1,3 +1,13 @@
+<script lang="ts">
+/**
+ * 自动重进换票的节流时间戳。
+ * 必须放在普通 script 块里才是**模块级**——写在 script setup 里每次挂载都会重置，
+ * 挡不住「换完票仍被 401」的死循环（如两端 FA_TICKET_SECRET 不一致）。
+ */
+let lastAutoRejoinAt = 0
+const REJOIN_THROTTLE_MS = 5000
+</script>
+
 <script setup lang="ts">
 /**
  * 采集页 —— 全流程的核心。
@@ -20,9 +30,11 @@ import ActionPrompt from '../components/ActionPrompt.vue'
 import FaceGuideOverlay from '../components/FaceGuideOverlay.vue'
 import ResultPanel from '../components/ResultPanel.vue'
 import { checkin, clearJoin, peekJoinSid, restoreJoin } from '../store'
+import { api } from '@/shared/api/client'
 import { auth } from '@/shared/store/auth'
 import { deviceHash, isSecureContextOk, isWeChat } from '@/shared/utils'
 import WeChatGuard from '@/shared/components/WeChatGuard.vue'
+import type { MobileAttendance } from '@/shared/api/types'
 
 const router = useRouter()
 const cam = useCamera()
@@ -42,7 +54,9 @@ const {
 } = cam
 
 const uploader = useFrameUploader({
-  ticket: checkin.ticket,
+  // 必须传取值函数而不是 checkin.ticket：刷新页面时内存态是空的，票据要等
+  // 下面 onMounted 的 restoreJoin() 才恢复，按值传会固定成空串 → start 401。
+  ticket: () => checkin.ticket,
   deviceHash: () => deviceHash(activeDeviceId.value),
   capture: () => cam.captureSmall(),
   toBlob: (f) => cam.toBlob(f),
@@ -61,11 +75,11 @@ const {
   detected,
   required: needCount,
   windowLeft,
-  sentFrames,
-  droppedFrames,
   errorText,
   blockedGate,
   retryBlocked,
+  ticketExpired,
+  challenge,
   finish,
   paused,
   begin,
@@ -79,9 +93,12 @@ const cooldownUntil = ref(0)
 const backoffLeft = ref(0)
 const phase = ref<'preparing' | 'probing' | 'capturing' | 'result'>('preparing')
 const probeText = ref('正在准备摄像头…')
+const probeWarn = ref(false)
 const needTap = ref(false)
 const deviceSheet = ref(false)
 const pausedByHidden = ref(false)
+/** 本场签到是否允许申诉（以会话配置为准，加载前默认保留入口） */
+const allowAppeal = ref(true)
 
 let probeTimer: number | undefined
 let cooldownTimer: number | undefined
@@ -92,8 +109,15 @@ const showResult = computed(
   () => phase.value === 'result' && (upState.value === 'DONE' || upState.value === 'ERROR')
 )
 const deviceLabel = computed(
-  () => devices.value.find((d) => d.deviceId === activeDeviceId.value)?.label || '默认摄像头'
+  () => devices.value.find((d) => d.deviceId === activeDeviceId.value)?.label || '前置摄像头'
 )
+/** 动态椭圆取景环状态：检测呼吸 / 异常琥珀 / 采集翠绿进度 / 提交核验脉冲 */
+const ringState = computed<'detecting' | 'warn' | 'capturing' | 'submitting'>(() => {
+  if (upState.value === 'SUBMITTING') return 'submitting'
+  if (upState.value === 'CAPTURING') return hint.value ? 'warn' : 'capturing'
+  if (blackHint.value || (phase.value === 'probing' && probeWarn.value)) return 'warn'
+  return 'detecting'
+})
 
 /* ---------------- 摄像头 ---------------- */
 
@@ -103,8 +127,8 @@ function setVideo(el: unknown) {
 
 async function startCamera() {
   needTap.value = false
-  // ★ 先枚举（此时还没有流），再开流。顺序反了会掐断正在用的流。
-  await refreshDevices()
+  // ★ 先枚举（此时无流，且不触发临时开流闪烁），再一次性开流（§7.4.1 #1）
+  await refreshDevices(false)
   const ok = await openCamera()
   if (!ok) {
     needTap.value = true
@@ -122,11 +146,13 @@ async function startCamera() {
 function startProbe() {
   stopProbe()
   cam.resetProbe()
+  probeWarn.value = false
   probeTimer = window.setInterval(() => {
     if (phase.value !== 'probing' || paused.value) return
     if (Date.now() < cooldownUntil.value) return
     const r = cam.probe()
     probeText.value = r.ok ? '画面已就绪，即将开始' : r.reason
+    probeWarn.value = !r.ok && (r.reason.includes('光线') || r.reason.includes('没有人'))
     if (!r.ok) {
       // 人离开镜头就重置失败计数，别让下一个人背前一个人的次数（§7.4.2 #2）
       if (r.reason.includes('没有人')) {
@@ -153,12 +179,17 @@ async function startChallenge() {
   await begin()
 }
 
-/** 采集结束统一收口：成功冷却 6 秒，失败按次数递增退避（§7.4.1 #5）。 */
-watch(upState, (st) => {
-  if (st === 'DONE') {
+/** 采集阶段切换与结束收口：动作出现与核验完成触发轻触觉反馈；失败按次数递增退避（§7.4.1 #5）。 */
+watch(upState, (st, prev) => {
+  if (st === 'CAPTURING' && prev !== 'CAPTURING') {
+    navigator.vibrate?.(40)
+  } else if (st === 'DONE') {
+    navigator.vibrate?.(40)
     phase.value = 'result'
     cooldownUntil.value = Date.now() + 6000
   } else if (st === 'ERROR') {
+    // 票据失效不是判定失败：不计次数、也不铺结果页（下面统一重进换票）。
+    if (ticketExpired.value) return
     attempts.value += 1
     phase.value = 'result'
     if (blockedGate.value !== 'multi_face') {
@@ -167,6 +198,27 @@ watch(upState, (st) => {
       startBackoffCounter(wait)
     }
   }
+})
+
+/**
+ * 票据失效（FA-1002）只有一个正确动作：换票。带 sid 回入口页由 /checkin?sid=
+ * 重新 join 领新票（入口页还会再核一次失败上限），没有 sid 说明上下文已丢，
+ * 回场次列表从头来。节流用来兜住「换了票还是 401」的异常场景。
+ */
+watch(ticketExpired, (bad) => {
+  if (!bad) return
+  stopProbe()
+  closeCamera()
+  const now = Date.now()
+  if (now - lastAutoRejoinAt < REJOIN_THROTTLE_MS) {
+    errorText.value = '签到票据异常，请回到首页重新进入，或提交申诉。'
+    retryBlocked.value = true
+    phase.value = 'result'
+    return
+  }
+  lastAutoRejoinAt = now
+  const sid = checkin.sid
+  router.replace(sid ? `/checkin?sid=${sid}` : '/checkin')
 })
 
 function startBackoffCounter(wait: number) {
@@ -193,8 +245,7 @@ async function retry() {
 }
 
 function goAppeal() {
-  // ★ 顺序不能反：clearJoin() 会把 checkin.sid 置为 null，先清再读就会跳到
-  // /appeal/null → 详情接口拿 NaN 路径参数 → 学生只看到「记录加载失败」（线上复现过）。
+  // ★ 顺序不能反：clearJoin() 会把 checkin.sid 置为 null，先清再读就会跳到 /appeal/null
   const sid = checkin.sid
   clearJoin()
   if (!sid) {
@@ -212,6 +263,23 @@ async function restartAfterMultiFace() {
 }
 
 /* ---------------- 设备切换（签到中允许热切，§7.4.3） ---------------- */
+
+async function openDevicePicker() {
+  // 首次进页时为消除二次开流闪烁未枚举全部 label；用户真点切换时在关流态补齐一次（严守 §7.4.1 #1）
+  if (cam.needsLabelUnlock()) {
+    stopProbe()
+    abortUpload()
+    closeCamera()
+    await refreshDevices(true)
+    const ok = await openCamera()
+    if (ok) {
+      resetUploader()
+      phase.value = 'probing'
+      startProbe()
+    }
+  }
+  deviceSheet.value = true
+}
 
 async function pickDevice(index: number) {
   deviceSheet.value = false
@@ -234,6 +302,17 @@ async function pickDevice(index: number) {
 
 /* ---------------- 生命周期 ---------------- */
 
+function loadAllowAppeal(sid: number) {
+  api
+    .get<MobileAttendance>(`/api/v1/mobile/attendance/${sid}`)
+    .then((d) => {
+      allowAppeal.value = d.canAppeal
+    })
+    .catch(() => {
+      /* 网络偶发失败时保留入口，由申诉页自身再核一次 */
+    })
+}
+
 function onVisibility() {
   if (document.hidden) {
     pausedByHidden.value = true
@@ -247,14 +326,9 @@ function onVisibility() {
 }
 
 onMounted(async () => {
-  // 微信 WebView 没有 getUserMedia，开了也白开。软引导（App.vue）可能已被学生
-  // 关掉，这里是硬拦：不进任何摄像头流程，只给复制链接。
+  // 微信 WebView 没有 getUserMedia，开了也白开
   if (isWeChat()) return
   if (!restoreJoin()) {
-    // 票据 60s 过期不等于场次信息丢失：带 sid 回入口页重新 join——
-    // 未达上限就续票进采集，已锁死（FA-3005）会在入口页直接给出
-    // 「超过三次识别失败，联系管理员」与申诉入口。刷新多少次结果一致：
-    // 权威计数在 checkin_attempt 表，不随前端状态重置。
     const sid = peekJoinSid()
     if (sid) {
       router.replace(`/checkin?sid=${sid}`)
@@ -264,6 +338,7 @@ onMounted(async () => {
     }
     return
   }
+  if (checkin.sid) loadAllowAppeal(checkin.sid)
   if (!isSecureContextOk()) {
     needTap.value = true
     probeText.value = '摄像头只能在 https 或 localhost 下使用，请用 https 打开本页'
@@ -284,17 +359,25 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="capture">
-    <!-- 上方信息条：班级 · 课程必须同显，学生要确认自己签的是这门课 -->
+    <!-- 上方信息条：班级 · 课程必须同显；右上角按钮保证 ≥44×44px 无障碍触控热区 -->
     <div class="head">
       <div class="pair">
         <span class="cls">{{ checkin.className || '本次签到' }}</span>
-        <span class="dot">·</span>
+        <span v-if="checkin.courseName" class="dot">·</span>
         <span class="crs">{{ checkin.courseName }}</span>
       </div>
       <div class="head-actions">
-        <!-- 常驻申诉入口：摄像头打不开/一直探测不过的学生，不能只有「关闭」这一条路 -->
-        <span class="appeal-link" @click="goAppeal">申诉</span>
-        <van-icon name="cross" size="20" color="#fff" @click="router.replace('/')" />
+        <button v-if="allowAppeal" type="button" class="hit-btn appeal-link" @click="goAppeal">
+          申诉
+        </button>
+        <button
+          type="button"
+          class="hit-btn close-btn"
+          aria-label="退出签到"
+          @click="router.replace('/')"
+        >
+          <van-icon name="cross" size="20" color="#fff" />
+        </button>
       </div>
     </div>
 
@@ -306,6 +389,8 @@ onBeforeUnmount(() => {
         :black-hint="blackHint"
         :blocked="blocked"
         :message="errorText"
+        :ring-state="ringState"
+        :progress="progress"
       >
         <template #action>
           <van-button size="small" type="primary" @click="restartAfterMultiFace">
@@ -320,8 +405,9 @@ onBeforeUnmount(() => {
       <div v-if="needTap && phase !== 'result'" class="tap-layer">
         <van-button round type="primary" @click="startCamera">点击开启摄像头</van-button>
         <p class="tip">{{ probeText }}</p>
-        <!-- 摄像头打不开是「签不了」的常见原因，这里必须直接给申诉，而不是让学生自己找入口 -->
-        <van-button size="small" plain @click="goAppeal">摄像头用不了？提交申诉</van-button>
+        <van-button v-if="allowAppeal" size="small" plain @click="goAppeal">
+          摄像头用不了？提交申诉
+        </van-button>
       </div>
 
       <div v-if="pausedByHidden" class="tap-layer">
@@ -329,9 +415,23 @@ onBeforeUnmount(() => {
         <p class="tip">已暂停采集，回到本页会自动继续</p>
       </div>
 
-      <!-- 指令区：只在 CAPTURING 出现，此前一律不显示 -->
+      <!-- 填补两个 UI 真空期：BASELINE（锁基线请求 /start，不提前透露动作指令）与 SUBMITTING（排空帧队列并核验） -->
+      <div v-if="upState === 'BASELINE'" class="busy-card" role="status" aria-live="polite">
+        <van-loading color="#6ecbff" size="28" />
+        <div class="busy-title">正在锁定面部基线…</div>
+        <div class="busy-sub">请保持正对镜头</div>
+      </div>
+
+      <div v-else-if="upState === 'SUBMITTING'" class="busy-card" role="status" aria-live="polite">
+        <van-loading type="spinner" color="#07c160" size="30" />
+        <div class="busy-title">正在核验活体特征，请稍候…</div>
+        <div class="busy-sub">请勿离开或关闭页面</div>
+      </div>
+
+      <!-- 指令区：只在 CAPTURING 出现，此前一律不显示（§4.4.3） -->
       <div v-if="upState === 'CAPTURING'" class="prompt-wrap">
         <ActionPrompt
+          :action="challenge?.action"
           :instruction="instruction"
           :hint="hint"
           :progress="progress"
@@ -348,12 +448,10 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="foot">
-      <van-button size="small" plain icon="exchange" @click="deviceSheet = true">
+      <van-button size="small" plain icon="exchange" @click="openDevicePicker">
         {{ deviceLabel }}
       </van-button>
-      <span class="stat">
-        已采 {{ sentFrames }} 帧<template v-if="droppedFrames"> · 丢 {{ droppedFrames }}</template>
-      </span>
+      <span class="stat">加密核验 · 不留存原图</span>
     </div>
 
     <!-- 结果层 -->
@@ -366,9 +464,10 @@ onBeforeUnmount(() => {
         :course-name="checkin.courseName"
         :student-name="auth.profile?.name"
         :attempts="attempts"
-        :can-appeal="true"
+        :can-appeal="allowAppeal"
         :retry-left="finish?.retryLeft"
         :retry-blocked="retryBlocked"
+        :backoff-left="backoffLeft"
         @retry="retry"
         @appeal="goAppeal"
       />
@@ -376,6 +475,7 @@ onBeforeUnmount(() => {
 
     <van-action-sheet
       v-model:show="deviceSheet"
+      safe-area-inset-bottom
       :actions="devices.map((d) => ({ name: d.label, subname: d.deviceId === activeDeviceId ? '当前使用' : '' }))"
       cancel-text="取消"
       close-on-click-action
@@ -402,7 +502,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: calc(10px + env(safe-area-inset-top)) 14px 8px;
+  padding: calc(6px + env(safe-area-inset-top)) 8px 4px 14px;
 }
 .pair {
   display: flex;
@@ -415,13 +515,28 @@ onBeforeUnmount(() => {
 .head-actions {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 2px;
   flex: 0 0 auto;
+}
+.hit-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  min-width: 44px;
+  height: 44px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 22px;
+  cursor: pointer;
+}
+.hit-btn:active {
+  background: rgba(255, 255, 255, 0.14);
 }
 .appeal-link {
   font-size: 13px;
-  color: rgba(255, 255, 255, 0.88);
-  padding: 4px 2px;
+  color: rgba(255, 255, 255, 0.9);
 }
 .cls,
 .crs {
@@ -450,6 +565,36 @@ onBeforeUnmount(() => {
   height: 100%;
   object-fit: cover;
   transform: scaleX(-1); /* 自拍视角：镜像后学生抬手方向和画面一致 */
+}
+.busy-card {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  min-width: 208px;
+  max-width: 78%;
+  padding: 18px 20px;
+  border-radius: 16px;
+  background: rgba(15, 18, 24, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+  z-index: 2;
+  pointer-events: none;
+}
+.busy-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: #fff;
+}
+.busy-sub {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.72);
 }
 .prompt-wrap {
   position: absolute;
@@ -499,7 +644,6 @@ onBeforeUnmount(() => {
 .stat {
   font-size: 11px;
   color: rgba(255, 255, 255, 0.55);
-  font-variant-numeric: tabular-nums;
 }
 .result-layer {
   position: absolute;

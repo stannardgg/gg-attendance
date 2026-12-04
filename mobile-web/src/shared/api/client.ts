@@ -219,7 +219,7 @@ export const api = {
 /* ---------------- 人脸服务 ---------------- */
 
 /** 人脸服务的鉴权是 checkinTicket（不是 JWT），所以单独一套薄封装。 */
-export function faceRequest<T>(
+export async function faceRequest<T>(
   path: string,
   ticket: string,
   init: { method?: string; body?: unknown } = {}
@@ -231,24 +231,38 @@ export function faceRequest<T>(
     headers['Content-Type'] = 'application/json'
     body = JSON.stringify(init.body)
   }
-  return fetch(`${FACE_BASE}${path}`, { method: init.method ?? 'GET', headers, body }).then(async (resp) => {
-    let payload: any
-    try {
-      payload = await resp.json()
-    } catch {
-      throw new ApiError(`HTTP-${resp.status}`, ERROR_MESSAGES['FA-9002'], resp.status)
-    }
-    const code: string = payload?.code ?? `HTTP-${resp.status}`
-    if (code !== 'FA-0000') {
-      throw new ApiError(code, payload?.message || ERROR_MESSAGES[code] || '人脸服务异常', resp.status, payload?.data ?? null)
-    }
-    return payload.data as T
-  })
+  let resp: Response
+  try {
+    resp = await fetch(`${FACE_BASE}${path}`, { method: init.method ?? 'GET', headers, body })
+  } catch {
+    throw new ApiError('NETWORK', '网络不太好，请检查网络后重试', 0)
+  }
+  let payload: any
+  try {
+    payload = await resp.json()
+  } catch {
+    throw new ApiError(`HTTP-${resp.status}`, ERROR_MESSAGES['FA-9002'], resp.status)
+  }
+  const code: string = payload?.code ?? `HTTP-${resp.status}`
+  if (code !== 'FA-0000') {
+    throw new ApiError(
+      code,
+      payload?.message || ERROR_MESSAGES[code] || '人脸服务异常',
+      resp.status,
+      payload?.data ?? null
+    )
+  }
+  return payload.data as T
 }
 
 export function messageOf(err: unknown): string {
   if (err instanceof ApiError) return err.message
-  if (err instanceof Error) return err.message
+  if (err instanceof Error) {
+    if (/failed to fetch|networkerror|load failed/i.test(err.message)) {
+      return '网络不太好，请检查网络后重试'
+    }
+    return err.message
+  }
   return '未知错误'
 }
 
@@ -257,15 +271,24 @@ export function messageOf(err: unknown): string {
  * 注意鉴权用的是**学生 JWT**（`studentJwt` scheme），不是 checkinTicket ——
  * 所以不能复用 faceRequest，否则人脸服务会把 JWT 当票据查 Redis，必然 401。
  */
-export async function enrollSample(blob: Blob): Promise<import('./types').EnrollSampleData> {
+export async function enrollSample(blob: Blob, retried = false): Promise<import('./types').EnrollSampleData> {
   const form = new FormData()
   form.append('frame', blob, 'sample.jpg')
   const token = getToken()
-  const resp = await fetch(`${FACE_BASE}/face-api/enroll/sample`, {
-    method: 'POST',
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-    body: form
-  })
+  let resp: Response
+  try {
+    resp = await fetch(`${FACE_BASE}/face-api/enroll/sample`, {
+      method: 'POST',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      body: form
+    })
+  } catch {
+    throw new ApiError('NETWORK', '网络不太好，请检查网络后重试', 0)
+  }
+  if (resp.status === 401 && !retried) {
+    const fresh = await refreshAccessToken()
+    if (fresh) return enrollSample(blob, true)
+  }
   let payload: any
   try {
     payload = await resp.json()

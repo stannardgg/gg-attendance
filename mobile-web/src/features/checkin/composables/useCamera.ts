@@ -38,6 +38,8 @@ export function useCamera() {
 
   /** 程序内改选中项时要屏蔽 change 回调，否则会误触发一次重开流（§7.4.1 #6）。 */
   let selfSwitch = false
+  /** 首次授权前 enumerateDevices 拿不到 label，延后到用户点「切换摄像头」时在关流态补齐，避免进页二次开流闪烁 */
+  let labelsLocked = false
   let blankStreak = 0
   let reconnects = 0
   let watchdog: number | undefined
@@ -48,10 +50,10 @@ export function useCamera() {
 
   /**
    * ★ 只能在**没有活动流**的时候调用（§7.4.1 #1）。
-   * 首次运行时 label 是空的，需要一个"临时开流 → 立刻停 → 再枚举"的解锁动作，
-   * 这个动作同样发生在真正开流之前，所以不违反约束。
+   * 默认不主动做「临时开流→关流」解锁，由后续真正 open() 一次性开流，消除真机摄像头二次启停闪烁；
+   * 仅当首次进页且用户主动点「切换摄像头」时传 unlock=true 在关流态补齐全部设备名。
    */
-  async function refreshDevices(): Promise<DeviceOption[]> {
+  async function refreshDevices(unlock = false): Promise<DeviceOption[]> {
     if (!navigator.mediaDevices?.enumerateDevices) return []
     if (stream.value) {
       // 有活动流时绝不枚举：直接把上次的列表还回去
@@ -60,14 +62,21 @@ export function useCamera() {
     let list = await navigator.mediaDevices.enumerateDevices()
     let cams = list.filter((d) => d.kind === 'videoinput')
     if (cams.length && cams.every((c) => !c.label)) {
-      try {
-        const tmp = await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
-        tmp.getTracks().forEach((t) => t.stop())
-        list = await navigator.mediaDevices.enumerateDevices()
-        cams = list.filter((d) => d.kind === 'videoinput')
-      } catch {
-        // 用户拒绝授权时留空 label，后面 open() 会给出明确提示
+      if (unlock) {
+        try {
+          const tmp = await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+          tmp.getTracks().forEach((t) => t.stop())
+          list = await navigator.mediaDevices.enumerateDevices()
+          cams = list.filter((d) => d.kind === 'videoinput')
+          labelsLocked = cams.every((c) => !c.label)
+        } catch {
+          labelsLocked = true
+        }
+      } else {
+        labelsLocked = true
       }
+    } else {
+      labelsLocked = false
     }
     devices.value = cams.map((c, i) => ({ deviceId: c.deviceId, label: c.label || `摄像头 ${i + 1}` }))
     return devices.value
@@ -86,9 +95,14 @@ export function useCamera() {
     blackHint.value = false
     blankStreak = 0
 
-    // 设备偏好来自上次会话；设备被拔掉/换过后要能回退默认（§7.4.3）
+    // 设备偏好来自上次会话；仅在已拿到真实 deviceId 列表且确认设备不存在时才清偏好（§7.4.3）
     const wanted = preferred || activeDeviceId.value || loadDevicePref()
-    if (wanted && devices.value.length && !devices.value.some((d) => d.deviceId === wanted)) {
+    if (
+      wanted &&
+      !labelsLocked &&
+      devices.value.length &&
+      !devices.value.some((d) => d.deviceId === wanted)
+    ) {
       saveDevicePref('')
     }
 
@@ -112,6 +126,18 @@ export function useCamera() {
     const track = stream.value.getVideoTracks()[0]
     activeDeviceId.value = track?.getSettings().deviceId || wanted
     if (activeDeviceId.value) saveDevicePref(activeDeviceId.value)
+    // 用当前轨道自身信息即时补齐当前摄像头名称（不调用 enumerateDevices，严守 §7.4.1 #1）
+    if (track?.label && activeDeviceId.value) {
+      const hit = devices.value.find((d) => d.deviceId === activeDeviceId.value)
+      if (hit) {
+        hit.label = track.label
+      } else {
+        devices.value = [
+          { deviceId: activeDeviceId.value, label: track.label },
+          ...devices.value.filter((d) => Boolean(d.deviceId))
+        ]
+      }
+    }
 
     if (video.value) {
       video.value.srcObject = stream.value
@@ -307,6 +333,7 @@ export function useCamera() {
     activeDeviceId,
     blackHint,
     isSelfSwitch: () => selfSwitch,
+    needsLabelUnlock: () => labelsLocked,
     refreshDevices,
     open,
     close,
