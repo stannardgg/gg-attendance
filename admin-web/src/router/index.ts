@@ -9,43 +9,43 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/layouts/MainLayout.vue'),
     children: [
       { path: '', redirect: '/dashboard' },
-      { path: 'dashboard', name: 'dashboard', component: () => import('@/features/dashboard/DashboardView.vue') },
-      { path: 'classes', name: 'classes', component: () => import('@/features/class/ClassView.vue') },
-      { path: 'courses', name: 'courses', component: () => import('@/features/course/CourseView.vue') },
-      { path: 'students', name: 'students', component: () => import('@/features/student/StudentView.vue') },
+      { path: 'dashboard', name: 'dashboard', meta: { title: '概览' }, component: () => import('@/features/dashboard/DashboardView.vue') },
+      { path: 'classes', name: 'classes', meta: { title: '班级管理' }, component: () => import('@/features/class/ClassView.vue') },
+      { path: 'courses', name: 'courses', meta: { title: '课程管理' }, component: () => import('@/features/course/CourseView.vue') },
+      { path: 'students', name: 'students', meta: { title: '学生管理' }, component: () => import('@/features/student/StudentView.vue') },
       {
         path: 'teachers',
         name: 'teachers',
         component: () => import('@/features/teacher/TeacherView.vue'),
-        meta: { roles: ['ADMIN'] }
+        meta: { title: '教师与授权', roles: ['ADMIN'] }
       },
       {
         path: 'profile',
         name: 'profile',
         component: () => import('@/features/profile/TeacherProfileView.vue'),
-        meta: { roles: ['TEACHER'] }
+        meta: { title: '我的资料', roles: ['TEACHER'] }
       },
-      { path: 'sessions', name: 'sessions', component: () => import('@/features/session/SessionListView.vue') },
-      { path: 'sessions/new', name: 'session-new', component: () => import('@/features/session/SessionCreateView.vue') },
+      { path: 'sessions', name: 'sessions', meta: { title: '签到场次' }, component: () => import('@/features/session/SessionListView.vue') },
+      { path: 'sessions/new', name: 'session-new', meta: { title: '发起签到', parent: 'sessions' }, component: () => import('@/features/session/SessionCreateView.vue') },
       {
         path: 'sessions/:id/live',
-        name: 'session-live',
+        name: 'session-live', meta: { title: '实时大屏', parent: 'sessions' },
         component: () => import('@/features/session/SessionLiveView.vue')
       },
-      { path: 'attendance', name: 'attendance', component: () => import('@/features/attendance/AttendanceView.vue') },
-      { path: 'appeals', name: 'appeals', component: () => import('@/features/appeal/AppealView.vue') },
-      { path: 'agent', name: 'agent', component: () => import('@/features/agent/AgentView.vue') },
+      { path: 'attendance', name: 'attendance', meta: { title: '考勤查询' }, component: () => import('@/features/attendance/AttendanceView.vue') },
+      { path: 'appeals', name: 'appeals', meta: { title: '申诉处理' }, component: () => import('@/features/appeal/AppealView.vue') },
+      { path: 'agent', name: 'agent', meta: { title: '智能助手' }, component: () => import('@/features/agent/AgentView.vue') },
       {
         path: 'audit',
         name: 'audit',
         component: () => import('@/features/system/AuditView.vue'),
-        meta: { roles: ['ADMIN'] }
+        meta: { title: '审计日志', roles: ['ADMIN'] }
       },
       {
         path: 'config',
         name: 'config',
         component: () => import('@/features/system/ConfigView.vue'),
-        meta: { roles: ['ADMIN'] }
+        meta: { title: '系统配置', roles: ['ADMIN'] }
       }
     ]
   },

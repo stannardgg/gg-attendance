@@ -15,6 +15,8 @@ import {
 } from '@/shared/api/client'
 import type { LoginResult, Me } from '@/shared/api/types'
 import { closeAdminLive, ensureAdminLive } from '@/shared/live/adminLive'
+import { broadcastAuthChange } from '@/shared/store/authSync'
+import { resetPending } from '@/shared/store/pending'
 
 interface AuthState {
   profile: Me['profile'] | null
@@ -43,6 +45,7 @@ export async function login(username: string, password: string): Promise<void> {
   setToken(data.accessToken, data.expiresIn)
   setRefreshToken(data.refreshToken)
   await loadMe()
+  broadcastAuthChange()
 }
 
 export async function loadMe(): Promise<void> {
@@ -95,5 +98,8 @@ export async function logout(): Promise<void> {
   clearTokens()
   auth.profile = null
   auth.permissions = []
+  auth.scope = { classIds: [], courseIds: [] }
+  resetPending()
   closeAdminLive()
+  broadcastAuthChange()
 }

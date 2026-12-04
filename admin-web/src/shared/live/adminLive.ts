@@ -11,7 +11,7 @@
  * 时先走一次静默续期换新令牌，换不出（未登录/refresh 失效）就停止重连，
  * 等下一次登录成功重新拉起——避免无令牌裸连打爆后端。
  */
-import { getCurrentScope, onScopeDispose } from 'vue'
+import { getCurrentScope, onScopeDispose, ref, readonly } from 'vue'
 import { getToken, refreshAccessToken } from '@/shared/api/client'
 
 /** 与后端 AdminChangeEvent 的常量保持一一对应（契约 java-api.yaml x-websocket-events） */
@@ -52,6 +52,14 @@ let desired = false
 type ConnState = 'idle' | 'connecting' | 'open'
 let state: ConnState = 'idle'
 
+/** 响应式连接状态：顶栏「同步状态灯」直接绑定它。 */
+const stateRef = ref<ConnState>('idle')
+export const adminLiveStatus = readonly(stateRef)
+function setState(next: ConnState) {
+  state = next
+  stateRef.value = next
+}
+
 function wsUrl(token: string): string {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
   return `${proto}//${location.host}/api/v1/admin/live?token=${encodeURIComponent(token)}`
@@ -66,16 +74,16 @@ async function connect(): Promise<void> {
     token = await refreshAccessToken()
     if (!token) return
   }
-  state = 'connecting'
+  setState('connecting')
   try {
     ws = new WebSocket(wsUrl(token))
   } catch {
-    state = 'idle'
+    setState('idle')
     scheduleReconnect()
     return
   }
   ws.onopen = () => {
-    state = 'open'
+    setState('open')
     reconnectDelay = 1000 // 连上就重置退避
   }
   ws.onmessage = (ev) => {
@@ -90,7 +98,7 @@ async function connect(): Promise<void> {
   }
   ws.onclose = (ev) => {
     ws = null
-    state = 'idle'
+    setState('idle')
     if (!desired) return
     if (ev.code === 1008) {
       // 握手鉴权失败：令牌无效/已登出。静默续期一次，换不出就不再重试
@@ -152,7 +160,7 @@ export function closeAdminLive(): void {
     }
     ws = null
   }
-  state = 'idle'
+  setState('idle')
 }
 
 /** 调试用：当前连接状态。 */
