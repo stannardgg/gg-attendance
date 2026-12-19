@@ -114,7 +114,7 @@ jobs:
           path: |
             ~/.npm/_npx
             ~/.openapi-generator
-          key: openapi-gen-${{ runner.os }}-${{ hashFiles('openapitools.json') }}
+          key: openapi-gen-${{ runner.os }}-${{ hashFiles('contracts/openapi/**') }}
           restore-keys: |
             openapi-gen-${{ runner.os }}-
 
